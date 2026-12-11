@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from src.core import telemetry
 from src.core.log import log
 
 # Estados de intenção (strings estáveis — persistidas no snapshot e em logs).
@@ -142,6 +143,7 @@ def authorized_boards(labels, config: dict) -> set[str]:
                 event="participation_authorization_label_invalid",
                 label=label, board=suffix,
             )
+            emit_participacao("rotulo_invalido", board=suffix)
     return result
 
 
@@ -297,6 +299,8 @@ def gate_block_event(board_id: str, col_id: str, issue: dict) -> None:
         issue=issue_id, board=board_id, column=col_id,
         classification=classification,
     )
+    emit_participacao("despacho_bloqueado", board=board_id, issue=issue_id,
+                      coluna=col_id, intencao=classification)
 
 
 def gate_keep(board_id: str, col_id: str, issue: dict) -> bool:
@@ -402,6 +406,7 @@ def migrate_legacy_intents(config: dict) -> int:
             f"migração de legados: {migrated} entrada(s) receberam intenção",
             event="participation_legacy_migrated", migrated=migrated,
         )
+        emit_participacao("legado_migrado", migradas=migrated)
     return migrated
 
 
@@ -468,3 +473,39 @@ def rollout_evidence(version: str, *, commit: str | None = None,
         event="rollout_evidence", **evidence,
     )
     return evidence
+
+
+# ── Telemetria (extensão do contrato v1) ─────────────────────────────────────
+
+def _evidencia(evidence) -> dict:
+    """Só os campos escalares da evidência (coluna, arquivamento, motivo)."""
+    if not isinstance(evidence, dict):
+        return {}
+    out = {}
+    for key, value in evidence.items():
+        if isinstance(value, (str, int, float, bool)) and value is not None:
+            out[f"esteira.participacao.evidencia.{key}"] = value
+    return out
+
+
+def emit_participacao(tipo: str, board=None, issue=None, coluna=None, intencao=None,
+                      evidencia=None, board_origem=None, tentativa=None,
+                      erro_tipo=None, proxima_tentativa_em=None, migradas=None) -> None:
+    """Fato do ciclo de vida da participação de uma issue nos quadros.
+
+    `tipo`: classificada, reconciliada, reconciliacao_falha, removida_externamente,
+    rotulo_invalido, despacho_bloqueado ou legado_migrado.
+    """
+    if not telemetry.enabled():
+        return
+    telemetry.emit(telemetry.EV_PARTICIPACAO, {
+        **telemetry.contexto(board=board, coluna=coluna, issue=issue),
+        "esteira.participacao.tipo": tipo,
+        "esteira.participacao.intencao": intencao,
+        "esteira.participacao.board_origem": board_origem,
+        "esteira.participacao.tentativa": tentativa,
+        "esteira.participacao.erro_tipo": erro_tipo,
+        "esteira.participacao.proxima_tentativa_em": proxima_tentativa_em,
+        "esteira.participacao.migradas": migradas,
+        **_evidencia(evidencia),
+    })

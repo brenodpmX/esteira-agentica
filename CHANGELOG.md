@@ -2,6 +2,50 @@
 
 Todas as mudanças relevantes deste projeto serão registradas neste arquivo.
 
+## [1.31.0] - 2026-12-11
+
+### Adicionado
+
+- **Telemetria configurável pelo `pipe.yml`**: nova seção opcional
+  `telemetria` com `servidor`, `porta`, `protocolo` (`http/protobuf` ou
+  `grpc`), `tls`, `intervalo_metricas_seg`, `pipe.id`, `pipe.nome`,
+  `ambiente`, `titulo_issue`, `metricas`, `traces`, `eventos.<familia>` e
+  `ativa`. Chave declarada vence a variável `OTEL_*` equivalente; chave
+  ausente cai na variável; `OTEL_SDK_DISABLED=true` desliga sempre;
+  cabeçalhos de autenticação seguem só em `OTEL_EXPORTER_OTLP_HEADERS`.
+  Validação no startup cita a chave. O endpoint passa explícito aos
+  exportadores (`/v1/traces`, `/v1/logs`, `/v1/metrics` no HTTP).
+- **Extensão aditiva do contrato v1** (`esteira.contrato` continua `1`):
+  eventos `esteira.agente.despacho`, `esteira.agente.retry`,
+  `esteira.sync.bloqueio`, `esteira.sync.arquivo`,
+  `esteira.sync.retirada_coluna`, `esteira.participacao.evento`,
+  `esteira.registro.expurgo`, `esteira.pipe.config` e
+  `esteira.pipe.preflight`; sete tipos novos de `esteira.pipe.incidente`;
+  `esteira.pipe.ciclo` com board, desfecho e duração das fases; métricas de
+  rate limit do board, issues por board/coluna/estado, issues com
+  `need_human`, execução em andamento, uptime, idade do último ciclo e
+  `process.cpu.time`/`process.memory.usage`/`process.thread.count`.
+  Filtro por família de evento (`telemetria.eventos`). Nenhum nome ou
+  atributo anterior mudou.
+
+## [1.30.0] - 2026-11-20
+
+### Adicionado
+
+- **Envio de telemetria OpenTelemetry (#355)**: a esteira publica eventos crus,
+  métricas de estado e traces no padrão OTLP (gRPC `4317` ou HTTP `4318`), para
+  dashboards em qualquer ferramenta compatível. Liga só com
+  `OTEL_EXPORTER_OTLP_ENDPOINT` (padrão recomendado `http://esteira-otlp:4318`);
+  sem ela, ou com `OTEL_SDK_DISABLED=true`, nada é enviado e o comportamento é
+  o de antes. Fila só em memória com descarte, exportação com teto de 2 s,
+  falha do coletor nunca afeta o processamento e gera no máximo um aviso a cada
+  10 minutos. Contrato v1 (`esteira.contrato=1`) com 15 eventos, 11 métricas e
+  3 spans, `service.instance.id` para distinguir pipes, sem prompt, conversa,
+  body, comentários, credenciais nem mensagem de erro bruta; título da issue só
+  com `ESTEIRA_TELEMETRIA_TITULO=true`. Novo override `compose.telemetria.yml`
+  liga o serviço `dind` à rede externa `esteira-telemetria`. Guia em
+  `doc/runbook/telemetria.md`.
+
 ## [1.29.1] - 2026-11-09
 
 ### Corrigido

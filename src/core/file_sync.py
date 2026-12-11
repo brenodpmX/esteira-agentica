@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from src.core import telemetry
 from src.core.board import Board, Issue
 from src.core.commands import NEED_HUMAN_LABEL
 from src.core.config import (ON_REJECT_BLOCK, ON_REJECT_SILENT,
@@ -186,6 +187,28 @@ def _warning_comment(rejections: list[Rejection], key: str, blocking: bool) -> s
     return "\n".join(lines)
 
 
+_MOTIVO_TELEMETRIA = {REASON_TYPE: "tipo_nao_permitido", REASON_SIZE: "tamanho_acima_do_limite"}
+
+
+def _emit_arquivo(board_id: str, issue_id, ref: "FileRef", resultado: str, policy,
+                  motivo: str | None = None, error_type: str | None = None) -> None:
+    """Um arquivo do corpo/comentários: `sincronizado`, `recusado` ou `falha`.
+
+    Só a extensão sai; nome e URL do arquivo nunca.
+    """
+    if not telemetry.enabled():
+        return
+    ext = _ext_of(_url_basename(ref.url)) or _ext_of(ref.name)
+    telemetry.emit(telemetry.EV_SYNC_ARQUIVO, {
+        **telemetry.contexto(board=board_id, issue=issue_id),
+        "esteira.arquivo.resultado": resultado,
+        "esteira.arquivo.motivo": _MOTIVO_TELEMETRIA.get(motivo, motivo),
+        "esteira.arquivo.extensao": ext,
+        "esteira.arquivo.politica": getattr(policy, "on_reject", None),
+        "error.type": error_type,
+    })
+
+
 def sync_issue_files(board_id: str, issue: Issue, comments: list[dict],
                      body_path: Path, board_obj: Board, config: dict) -> bool:
     texts = [issue.body or ""]
@@ -204,6 +227,8 @@ def sync_issue_files(board_id: str, issue: Issue, comments: list[dict],
             log.warning("FileSync", f"[{board_id}] #{issue.id} falha ao baixar "
                         f"'{display_name(ref)}': {exc}",
                         board_id=board_id, issue_id=issue.id, url=ref.url)
+            _emit_arquivo(board_id, issue.id, ref, "falha", policy,
+                          error_type=type(exc).__name__)
             continue
         if rejection:
             rejections.append(rejection)
@@ -211,10 +236,13 @@ def sync_issue_files(board_id: str, issue: Issue, comments: list[dict],
                       f"'{display_name(ref)}': {rejection.reason}",
                       board_id=board_id, issue_id=issue.id, file=display_name(ref),
                       url=ref.url, reason=rejection.reason, on_reject=policy.on_reject)
+            _emit_arquivo(board_id, issue.id, ref, "recusado", policy,
+                          motivo=rejection.reason)
         else:
             log.trace("FileSync", f"[{board_id}] #{issue.id} arquivo sincronizado "
                       f"'{display_name(ref)}'", board_id=board_id, issue_id=issue.id,
                       url=ref.url)
+            _emit_arquivo(board_id, issue.id, ref, "sincronizado", policy)
 
     if not rejections or policy.on_reject == ON_REJECT_SILENT:
         return False

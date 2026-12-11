@@ -25,8 +25,10 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from src.core import telemetry
 from src.core.log import log
-from src.core.participation import (
+from src.core.participation import (  # noqa: I001
+    emit_participacao as _emit_participacao,
     Classification,
     ParticipationQueryError,
     PROPAGATED,
@@ -76,6 +78,9 @@ def event_classified(issue, board, classification: Classification) -> None:
         evidence=classification.evidence,
         timestamp=_iso(_now()),
     )
+    _emit_participacao("classificada", board=board, issue=issue,
+                       intencao=classification.intent,
+                       evidencia=classification.evidence)
 
 
 def event_reconciled(issue, origin_board, propagated_board, detected_at) -> None:
@@ -89,6 +94,8 @@ def event_reconciled(issue, origin_board, propagated_board, detected_at) -> None
         propagated_board=propagated_board,
         detected_at=detected_at, reconciled_at=_iso(_now()),
     )
+    _emit_participacao("reconciliada", board=propagated_board, issue=issue,
+                       board_origem=origin_board)
 
 
 def event_reconcile_failed(issue, board, attempt, next_attempt_at, error_kind) -> None:
@@ -101,6 +108,9 @@ def event_reconcile_failed(issue, board, attempt, next_attempt_at, error_kind) -
         issue=str(issue), board=board, attempt=attempt,
         next_attempt_at=next_attempt_at, error_kind=error_kind,
     )
+    _emit_participacao("reconciliacao_falha", board=board, issue=issue,
+                       tentativa=attempt, erro_tipo=error_kind,
+                       proxima_tentativa_em=next_attempt_at)
 
 
 def event_removed_externally(issue, board, first_seen_at, observed_removed_at) -> None:
@@ -113,6 +123,7 @@ def event_removed_externally(issue, board, first_seen_at, observed_removed_at) -
         issue=str(issue), board=board,
         first_seen_at=first_seen_at, observed_removed_at=observed_removed_at,
     )
+    _emit_participacao("removida_externamente", board=board, issue=issue)
 
 
 def event_cross_board_link_blocked(parent, child, parent_board, child_board,
@@ -127,6 +138,7 @@ def event_cross_board_link_blocked(parent, child, parent_board, child_board,
         parent_board=parent_board, child_board=child_board,
         config_version=config_version,
     )
+    telemetry.incidente("cross_board_bloqueado", board=child_board, issue=child)
 
 
 # ── Estado de pendências (retentativa sem bloqueio) ────────────────────────────

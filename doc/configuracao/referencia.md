@@ -13,8 +13,8 @@ a esteira. Cada chave aparece uma vez, com o mesmo conjunto de campos:
 
 Trechos entre `<` e `>` no nome da chave são escolhidos por você: `<board_id>`,
 `<column_id>`, `<flow_id>`, `<repo_id>`, `<platform_id>` e `<agent_id>` são ids
-livres; `<valor>`, `<condicao>` e `<origem>` estão explicados na própria chave.
-Uma chave opcional só vale quando o bloco que a contém existe.
+livres; `<valor>`, `<condicao>`, `<origem>` e `<familia>` estão explicados na
+própria chave. Uma chave opcional só vale quando o bloco que a contém existe.
 
 A validação roda na inicialização. Valor fora do aceito encerra a esteira com
 uma mensagem que cita o caminho da chave, antes de qualquer alteração no board.
@@ -319,6 +319,182 @@ default: enabled
 valores_aceitos: enabled | suspended (exatamente assim)
 efeito_ausencia: novos vínculos entre boards são permitidos
 exemplo: suspended
+```
+
+## Telemetria
+
+O bloco `telemetria` envia eventos, métricas e traces no padrão OpenTelemetry
+(OTLP) para um coletor. Sem o bloco, valem as variáveis `OTEL_*` do ambiente.
+Com o bloco, cada chave declarada vence a variável equivalente. O guia completo
+está em [`doc/runbook/telemetria.md`](../runbook/telemetria.md).
+
+### `telemetria.ativa`
+
+```text
+chave: telemetria.ativa
+descricao: Liga ou desliga o envio de telemetria sem apagar o bloco.
+tipo: booleano
+obrigatoriedade: opcional
+default: true
+valores_aceitos: true | false
+efeito_ausencia: com o bloco presente, a telemetria fica ligada
+exemplo: false
+```
+
+### `telemetria.servidor`
+
+```text
+chave: telemetria.servidor
+descricao: Nome de host ou IP do coletor OTLP, sem protocolo, porta nem caminho.
+tipo: string
+obrigatoriedade: opcional
+default: sem default
+valores_aceitos: host ou IP; obrigatória quando o bloco telemetria existe e telemetria.ativa não é false
+efeito_ausencia: a validação falha com 'telemetria.servidor: obrigatório quando a telemetria está ativa'
+exemplo: esteira-otlp
+```
+
+### `telemetria.porta`
+
+```text
+chave: telemetria.porta
+descricao: Porta do coletor OTLP. O padrão do OpenTelemetry é 4318 para http/protobuf e 4317 para grpc.
+tipo: inteiro
+obrigatoriedade: opcional
+default: sem default
+valores_aceitos: inteiro de 1 a 65535; obrigatória quando o bloco telemetria existe e telemetria.ativa não é false
+efeito_ausencia: a validação falha com 'telemetria.porta: obrigatório quando a telemetria está ativa'
+exemplo: 4318
+```
+
+### `telemetria.protocolo`
+
+```text
+chave: telemetria.protocolo
+descricao: Protocolo de envio ao coletor.
+tipo: string
+obrigatoriedade: opcional
+default: http/protobuf
+valores_aceitos: http/protobuf | grpc
+efeito_ausencia: usa OTEL_EXPORTER_OTLP_PROTOCOL; sem ela, http/protobuf
+exemplo: grpc
+```
+
+### `telemetria.tls`
+
+```text
+chave: telemetria.tls
+descricao: Usa conexão segura com o coletor (https ou gRPC com TLS).
+tipo: booleano
+obrigatoriedade: opcional
+default: false
+valores_aceitos: true | false
+efeito_ausencia: a conexão com o coletor é sem TLS
+exemplo: true
+```
+
+### `telemetria.intervalo_metricas_seg`
+
+```text
+chave: telemetria.intervalo_metricas_seg
+descricao: Intervalo, em segundos, entre dois envios das métricas.
+tipo: inteiro
+obrigatoriedade: opcional
+default: 60
+valores_aceitos: inteiro > 0
+efeito_ausencia: usa OTEL_METRIC_EXPORT_INTERVAL; sem ela, 60 segundos
+exemplo: 30
+```
+
+### `telemetria.pipe.id`
+
+```text
+chave: telemetria.pipe.id
+descricao: Identificador único da pipe nos painéis (service.instance.id). Obrigatório na prática quando duas pipes usam o mesmo repositório.
+tipo: string
+obrigatoriedade: opcional
+default: URL do repositório de trabalho, sem credencial
+valores_aceitos: texto não vazio, sem ',' nem '='
+efeito_ausencia: a pipe é identificada pela URL do repositório
+exemplo: pipe-loja
+```
+
+### `telemetria.pipe.nome`
+
+```text
+chave: telemetria.pipe.nome
+descricao: Nome legível da pipe nos painéis (esteira.pipe.nome).
+tipo: string
+obrigatoriedade: opcional
+default: nome do repositório de trabalho
+valores_aceitos: texto não vazio, sem ',' nem '='
+efeito_ausencia: a pipe aparece com o nome do repositório
+exemplo: Pipe da loja
+```
+
+### `telemetria.ambiente`
+
+```text
+chave: telemetria.ambiente
+descricao: Ambiente da pipe nos painéis (deployment.environment.name).
+tipo: string
+obrigatoriedade: opcional
+default: sem default
+valores_aceitos: texto não vazio, sem ',' nem '='
+efeito_ausencia: usa PIPE_ENVIRONMENT; sem ela, o atributo não é enviado
+exemplo: producao
+```
+
+### `telemetria.titulo_issue`
+
+```text
+chave: telemetria.titulo_issue
+descricao: Inclui o título da issue nos eventos (esteira.issue.titulo).
+tipo: booleano
+obrigatoriedade: opcional
+default: false
+valores_aceitos: true | false
+efeito_ausencia: usa ESTEIRA_TELEMETRIA_TITULO; sem ela, o título nunca sai
+exemplo: true
+```
+
+### `telemetria.metricas`
+
+```text
+chave: telemetria.metricas
+descricao: Envia as métricas de estado (gauges).
+tipo: booleano
+obrigatoriedade: opcional
+default: true
+valores_aceitos: true | false
+efeito_ausencia: as métricas são enviadas
+exemplo: false
+```
+
+### `telemetria.traces`
+
+```text
+chave: telemetria.traces
+descricao: Envia os traces (spans) das execuções, do sync e das chamadas ao board.
+tipo: booleano
+obrigatoriedade: opcional
+default: true
+valores_aceitos: true | false
+efeito_ausencia: os traces são enviados
+exemplo: false
+```
+
+### `telemetria.eventos.<familia>`
+
+```text
+chave: telemetria.eventos.<familia>
+descricao: Liga ou desliga uma família de eventos. A família é o segundo segmento do nome do evento (esteira.sync.item é da família sync).
+tipo: booleano
+obrigatoriedade: opcional
+default: true
+valores_aceitos: <familia>: agente | consumo | sync | board | issue | pipe | participacao | registro; valor true | false
+efeito_ausencia: todas as famílias são enviadas
+exemplo: false
 ```
 
 ## Projeto

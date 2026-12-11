@@ -1,6 +1,17 @@
 # Exemplo de Referência — cenário hipotético. Nenhum dado real.
 sleep: 60
 
+# Telemetria opcional (OpenTelemetry/OTLP). Descomente para enviar a um coletor.
+# telemetria:
+#   servidor: esteira-otlp
+#   porta: 4318
+#   protocolo: http/protobuf
+#   pipe:
+#     id: vitrine-referencia
+#     nome: Vitrine de Referência
+#   eventos:
+#     participacao: false
+
 log:
   dir: logs
   ttl: 10
