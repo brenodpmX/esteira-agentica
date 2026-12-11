@@ -44,6 +44,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from src.core import telemetry
 from src.core.log import log
 
 # Arquivo de estado interno durável e protegido (entra em PROTECTED_PATHS).
@@ -676,4 +677,9 @@ def purge_expired(retencao_dias: int | None, now: float | None = None) -> int:
             event="execution_record_purge",
             removidos=removidos, retencao_dias=retencao_dias,
         )
+        telemetry.emit(telemetry.EV_REGISTRO_EXPURGO, {
+            "esteira.registro.removidos": removidos,
+            "esteira.registro.mantidos": len(mantidos),
+            "esteira.registro.retencao_dias": retencao_dias,
+        })
     return removidos

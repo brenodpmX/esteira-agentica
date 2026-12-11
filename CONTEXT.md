@@ -17,6 +17,22 @@ A versão é exibida no log ao iniciar a esteira.
 
 ## Changelog
 
+### Telemetria pelo `pipe.yml` e extensão do contrato v1 (v1.31.0)
+
+- Bump: `1.30.0` → `1.31.0` (MINOR — chave nova opcional e sinais novos,
+  compatível com quem usa só `OTEL_*`).
+- `src/core/telemetry_config.py`: valida a seção `telemetria` e resolve as
+  variáveis efetivas (pipe.yml sobre o ambiente). `setup_telemetry` passa o
+  resultado para `otel_telemetry.build` e para `telemetry.configure`, que
+  guarda o filtro por família (`esteira.<familia>.*`), `traces` e `metricas`.
+- O adapter OTel passa o endpoint explícito aos exportadores, porque o SDK
+  só lê `os.environ`; os cabeçalhos continuam lidos pelo SDK.
+- Princípio: a esteira envia o que tem; o dashboard se adapta. A extensão só
+  acrescenta nomes (`EVENTOS_EXTENSAO`, `INCIDENTES_EXTENSAO`,
+  `METRICAS_EXTENSAO`); `EVENTOS_V1`/`METRICAS_V1` ficam congelados nos testes.
+- Contrato e operação: `doc/runbook/telemetria.md`; chaves em
+  `doc/configuracao/referencia.md`.
+
 ### Envio de telemetria OpenTelemetry — contrato v1 (v1.30.0 — #355)
 
 A esteira passa a publicar eventos crus, métricas de estado e traces no padrão
@@ -189,6 +205,7 @@ src/
 │   ├── session.py      # Índice de sessões do agente (.pipe/sessions.json)
 │   ├── telemetry.py    # TelemetryPort + no-op + contrato de telemetria v1
 │   ├── telemetry_metrics.py # Leitores das métricas de estado (gauges)
+│   ├── telemetry_config.py # Seção `telemetria` do pipe.yml (validação e precedência)
 │   └── sync.py         # Sincronização local ↔ board (detect + apply)
 ├── adapters/           # Implementações de ports
 │   ├── github_board.py # Adapter para GitHub Projects V2

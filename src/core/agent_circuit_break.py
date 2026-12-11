@@ -358,6 +358,8 @@ class CircuitBreaker:
                     event="agent_circuit_break_count_write_skipped",
                     board_id=board_id, issue_id=str(issue_id),
                 )
+                telemetry.incidente("circuit_break_contagem_nao_gravada",
+                                    board=board_id, issue=issue_id)
             return AdmissionDecision(admitted=True)
 
         # Política ativa: decide ANTES de registrar a ocorrência excedente.

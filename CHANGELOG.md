@@ -2,6 +2,32 @@
 
 Todas as mudanças relevantes deste projeto serão registradas neste arquivo.
 
+## [1.31.0] - 2026-12-11
+
+### Adicionado
+
+- **Telemetria configurável pelo `pipe.yml`**: nova seção opcional
+  `telemetria` com `servidor`, `porta`, `protocolo` (`http/protobuf` ou
+  `grpc`), `tls`, `intervalo_metricas_seg`, `pipe.id`, `pipe.nome`,
+  `ambiente`, `titulo_issue`, `metricas`, `traces`, `eventos.<familia>` e
+  `ativa`. Chave declarada vence a variável `OTEL_*` equivalente; chave
+  ausente cai na variável; `OTEL_SDK_DISABLED=true` desliga sempre;
+  cabeçalhos de autenticação seguem só em `OTEL_EXPORTER_OTLP_HEADERS`.
+  Validação no startup cita a chave. O endpoint passa explícito aos
+  exportadores (`/v1/traces`, `/v1/logs`, `/v1/metrics` no HTTP).
+- **Extensão aditiva do contrato v1** (`esteira.contrato` continua `1`):
+  eventos `esteira.agente.despacho`, `esteira.agente.retry`,
+  `esteira.sync.bloqueio`, `esteira.sync.arquivo`,
+  `esteira.sync.retirada_coluna`, `esteira.participacao.evento`,
+  `esteira.registro.expurgo`, `esteira.pipe.config` e
+  `esteira.pipe.preflight`; sete tipos novos de `esteira.pipe.incidente`;
+  `esteira.pipe.ciclo` com board, desfecho e duração das fases; métricas de
+  rate limit do board, issues por board/coluna/estado, issues com
+  `need_human`, execução em andamento, uptime, idade do último ciclo e
+  `process.cpu.time`/`process.memory.usage`/`process.thread.count`.
+  Filtro por família de evento (`telemetria.eventos`). Nenhum nome ou
+  atributo anterior mudou.
+
 ## [1.30.0] - 2026-11-20
 
 ### Adicionado

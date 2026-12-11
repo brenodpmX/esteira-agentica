@@ -4,6 +4,13 @@ O que muda em cada versão da Esteira Agêntica, em poucas linhas. O campo
 `acao` diz o que você precisa fazer ao atualizar; `nenhuma` quer dizer que
 basta atualizar. A versão mais recente fica no topo.
 
+## 1.31.0
+
+versao: 1.31.0
+data: 2026-12-11
+destaques: A telemetria agora se configura no pipe.yml, na nova seção telemetria: servidor, porta, protocolo, TLS, nome da pipe e ambiente ficam junto do resto da configuração. Também dá para escolher quais grupos de eventos enviar. A esteira passou a enviar mais informação: início de cada execução, novas tentativas, bloqueios do sincronismo, arquivos baixados ou recusados, retirada de colunas, configuração ativa, credenciais do arranque, issues por coluna e uso de CPU e memória.
+acao: nenhuma. Quem já usa as variáveis OTEL_* não precisa mudar nada. Para usar o pipe.yml, veja telemetria.* na referência de configuração.
+
 ## 1.30.0
 
 versao: 1.30.0

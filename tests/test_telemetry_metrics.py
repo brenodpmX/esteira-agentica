@@ -22,10 +22,19 @@ def _registrar(config=None, port=None, clock=time.time):
     return coletor
 
 
-def _port(throttle=4, penalty=0):
+def _port(throttle=4, penalty=0, rate_limit=None):
     port = MagicMock()
-    port.rate_state.return_value = {"throttle_s": throttle, "penalty_h": penalty}
+    port.rate_state.return_value = {"throttle_s": throttle, "penalty_h": penalty,
+                                    "rate_limit": rate_limit or {}}
     return port
+
+
+# Métricas que só aparecem com dado observado (sem ponto quando não há o que medir).
+OPCIONAIS = {"esteira.consumo.acumulado", "esteira.consumo.limite",
+             "esteira.consumo.bloqueado", "esteira.board.rate_limit.restante",
+             "esteira.board.rate_limit.limite", "esteira.board.rate_limit.reset_s",
+             "esteira.board.issues", "esteira.board.issues.need_human",
+             "esteira.pipe.ultimo_ciclo.idade"}
 
 
 def _write(path, data):
@@ -40,10 +49,10 @@ def _ts(seconds_ago, now):
 def test_todas_as_metricas_do_contrato_registradas(isolamento):
     coletor = _registrar(port=_port())
     nomes = set(coletor.metricas())
-    assert set(telemetry_metrics.METRICAS) - nomes <= {"esteira.consumo.acumulado",
-                                                       "esteira.consumo.limite",
-                                                       "esteira.consumo.bloqueado"}
-    assert len(telemetry_metrics.METRICAS) == 11
+    assert set(telemetry_metrics.METRICAS) - nomes <= OPCIONAIS
+    assert len(telemetry_metrics.METRICAS_V1) == 11
+    assert telemetry_metrics.METRICAS[:11] == telemetry_metrics.METRICAS_V1
+    assert len(set(telemetry_metrics.METRICAS)) == len(telemetry_metrics.METRICAS)
 
 
 def test_ct_met_01_throttle(isolamento):
@@ -228,8 +237,16 @@ def test_ct_met_card_nenhuma_metrica_tem_id_de_issue(isolamento):
     _write(DEAD_LETTER_FILE, [{"uuid": "a", "board": BOARD_ID, "id": "42",
                                "category": "definitivo"}])
     _write(ORPHAN_FILE, [{"board": BOARD_ID, "apparent_id": "42"}])
-    coletor = _registrar(_config_limite(), port=_port())
-    metricas = coletor.metricas()
+    from tests._telemetria_helpers import escrever_snapshot, issue_snapshot
+    escrever_snapshot(BOARD_ID, [issue_snapshot("42", labels=["need_human"])])
+    telemetry_metrics.ciclo_concluido()
+    telemetry_metrics.execucao_iniciada(BOARD_ID, "desenvolvimento", "dev")
+    try:
+        coletor = _registrar(_config_limite(), port=_port(rate_limit={
+            "core": {"remaining": 4000, "limit": 5000, "reset": int(now) + 60}}))
+        metricas = coletor.metricas()
+    finally:
+        telemetry_metrics.execucao_terminada()
     assert set(telemetry_metrics.METRICAS) == set(metricas)
     infratores = [(nome, chave) for nome, pts in metricas.items() for _, attrs in pts
                   for chave, valor in attrs.items()

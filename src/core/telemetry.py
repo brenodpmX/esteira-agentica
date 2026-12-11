@@ -34,18 +34,50 @@ EV_PIPE_CICLO = "esteira.pipe.ciclo"
 EV_PIPE_CICLO_VIDA = "esteira.pipe.ciclo_vida"
 EV_PIPE_INCIDENTE = "esteira.pipe.incidente"
 
-EVENTOS = (
+# Extensão do contrato v1 (aditiva: nenhum nome ou atributo anterior mudou).
+EV_DESPACHO = "esteira.agente.despacho"
+EV_RETRY = "esteira.agente.retry"
+EV_SYNC_BLOQUEIO = "esteira.sync.bloqueio"
+EV_SYNC_ARQUIVO = "esteira.sync.arquivo"
+EV_SYNC_RETIRADA_COLUNA = "esteira.sync.retirada_coluna"
+EV_PARTICIPACAO = "esteira.participacao.evento"
+EV_REGISTRO_EXPURGO = "esteira.registro.expurgo"
+EV_PIPE_CONFIG = "esteira.pipe.config"
+EV_PIPE_PREFLIGHT = "esteira.pipe.preflight"
+
+EVENTOS_V1 = (
     EV_EXECUCAO, EV_ADMISSAO_NEGADA, EV_CIRCUIT_BREAK, EV_CONSUMO_LIMITE,
     EV_SYNC_ITEM, EV_BOARD_API, EV_BOARD_THROTTLE, EV_BOARD_PENALTY,
     EV_SYNC_BREAKER, EV_SYNC_ESCALACAO, EV_ISSUE_UPSERT, EV_ISSUE_TRANSICAO,
     EV_PIPE_CICLO, EV_PIPE_CICLO_VIDA, EV_PIPE_INCIDENTE,
 )
 
-INCIDENTES = (
+EVENTOS_EXTENSAO = (
+    EV_DESPACHO, EV_RETRY, EV_SYNC_BLOQUEIO, EV_SYNC_ARQUIVO, EV_SYNC_RETIRADA_COLUNA,
+    EV_PARTICIPACAO, EV_REGISTRO_EXPURGO, EV_PIPE_CONFIG, EV_PIPE_PREFLIGHT,
+)
+
+EVENTOS = EVENTOS_V1 + EVENTOS_EXTENSAO
+
+INCIDENTES_V1 = (
     "instance_lock_recusado", "preflight_falha", "steering_reescrito",
     "snapshot_restaurado", "arquivo_fantasma", "cross_board_bloqueado",
     "registro_execucao_falha",
 )
+
+INCIDENTES_EXTENSAO = (
+    "consumo_estado_recuperado", "consumo_persistencia_falha", "consumo_fuso_invalido",
+    "consumo_config_invalida", "circuit_break_admissao_erro",
+    "circuit_break_contagem_nao_gravada", "sync_breaker_estado_reiniciado",
+)
+
+INCIDENTES = INCIDENTES_V1 + INCIDENTES_EXTENSAO
+
+
+def familia(name: str) -> str:
+    """Família de um evento: segundo segmento de `esteira.<familia>.*`."""
+    parts = str(name).split(".")
+    return parts[1] if len(parts) > 1 else ""
 
 
 class TelemetrySpan:
@@ -98,12 +130,28 @@ class NoopTelemetry(TelemetryPort):
 
 _port: TelemetryPort = NoopTelemetry()
 _board_platform: str | None = None
+# Variáveis efetivas (pipe.yml sobre o ambiente); None = ler os.environ.
+_environ: dict | None = None
+_familias_off: frozenset = frozenset()
+_traces_off = False
+_metricas_off = False
 
 
-def configure(port: TelemetryPort | None, board_platform: str | None = None) -> None:
-    global _port, _board_platform
+def configure(port: TelemetryPort | None, board_platform: str | None = None,
+              environ: dict | None = None) -> None:
+    from src.core import telemetry_config as tc
+
+    global _port, _board_platform, _environ, _familias_off, _traces_off, _metricas_off
     _port = port or NoopTelemetry()
     _board_platform = board_platform
+    _environ = dict(environ) if environ is not None else None
+    _familias_off = tc.familias_desligadas(_environ)
+    _traces_off = tc.flag(_environ, tc.TRACES_OFF_ENV)
+    _metricas_off = tc.flag(_environ, tc.METRICAS_OFF_ENV)
+
+
+def familia_ligada(name: str) -> bool:
+    return familia(name) not in _familias_off
 
 
 def current() -> TelemetryPort:
@@ -134,7 +182,7 @@ def clean(attributes: dict | None) -> dict:
 
 
 def emit(name: str, attributes: dict | None = None) -> None:
-    if not enabled():
+    if not enabled() or not familia_ligada(name):
         return
     try:
         _port.emit_event(name, clean(attributes))
@@ -161,7 +209,7 @@ class _SafeSpan(TelemetrySpan):
 
 @contextmanager
 def span(name: str, attributes: dict | None = None):
-    if not enabled():
+    if not enabled() or _traces_off:
         yield _NOOP_SPAN
         return
     cm = None
@@ -190,7 +238,7 @@ def span(name: str, attributes: dict | None = None):
 
 
 def register_gauge(name: str, unit: str, description: str, callback) -> None:
-    if not enabled():
+    if not enabled() or _metricas_off:
         return
 
     def _safe():
@@ -213,7 +261,8 @@ def shutdown(timeout_s: float = 2.0) -> None:
 
 
 def titulo_habilitado() -> bool:
-    return os.environ.get(TITULO_ENV, "").strip().lower() == "true"
+    env = os.environ if _environ is None else _environ
+    return (env.get(TITULO_ENV) or "").strip().lower() == "true"
 
 
 def _titulo(body_path) -> str | None:
@@ -315,7 +364,7 @@ def resource_attributes(config: dict, environ=None) -> dict:
 
 
 def incidente(tipo: str, board=None, issue=None) -> None:
-    if not enabled():
+    if not enabled() or not familia_ligada(EV_PIPE_INCIDENTE):
         return
     emit(EV_PIPE_INCIDENTE, {
         "esteira.incidente.tipo": tipo,

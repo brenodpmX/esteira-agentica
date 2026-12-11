@@ -60,6 +60,9 @@ EVENT_TZ_FALLBACK = "consumo_limite_fuso_fallback"
 EVENT_PERSIST_ERROR = "consumo_limite_persistencia_falha"
 EVENT_UNIT_MISMATCH = "consumo_limite_unidade_divergente"
 
+# Incidente de fuso inválido sai uma vez por (plataforma, fuso) no processo.
+_TZ_INCIDENTE_EMITIDO: set = set()
+
 RESUME_BY_CHANGE = "aumento/desativacao do limite"
 
 
@@ -251,6 +254,7 @@ def _fallback_policy(config: dict, platform_id: str, exc: Exception) -> LimitPol
         f"mantida a configuração carregada no início: {exc}",
         event="consumo_limite_config_runtime_invalida", plataforma=platform_id,
     )
+    telemetry.incidente("consumo_config_invalida")
     return resolve_policy(config, platform_id)
 
 
@@ -294,6 +298,9 @@ def resolve_tz(name: str | None, platform_id: str = ""):
             f"fuso local da máquina: {exc.__class__.__name__}",
             event=EVENT_TZ_FALLBACK, plataforma=platform_id, fuso=name,
         )
+        if (platform_id, name) not in _TZ_INCIDENTE_EMITIDO:
+            _TZ_INCIDENTE_EMITIDO.add((platform_id, name))
+            telemetry.incidente("consumo_fuso_invalido")
         return None
 
 
@@ -373,6 +380,7 @@ def load_state() -> dict:
         f"estado do acumulado de consumo {motivo} — zerado com segurança",
         event=EVENT_RECOVERY, motivo=motivo,
     )
+    telemetry.incidente("consumo_estado_recuperado")
     return _empty_state()
 
 
@@ -410,10 +418,12 @@ def ensure_state_initialized(policy: LimitPolicy) -> None:
         "estado do acumulado de consumo ausente — iniciado zerado",
         event=EVENT_RECOVERY, motivo="ausente",
     )
+    telemetry.incidente("consumo_estado_recuperado")
     try:
         save_state(_empty_state())
     except ConsumptionStateError as exc:
         log.error("ConsumoLimite", str(exc), event=EVENT_PERSIST_ERROR)
+        telemetry.incidente("consumo_persistencia_falha")
 
 
 def _period_entry(plat: dict, period: str, start: datetime, platform_id: str | None = None,
@@ -629,3 +639,4 @@ class ConsumptionLimiter:
                 event=EVENT_PERSIST_ERROR, instancia=self._instance,
                 plataforma=platform_id, **extra,
             )
+            telemetry.incidente("consumo_persistencia_falha")

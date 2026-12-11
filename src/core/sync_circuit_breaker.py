@@ -165,6 +165,29 @@ def _emit_transition(scope: str, platform: str, previous: str, new: str,
     })
 
 
+def _iso_ts(ts) -> str | None:
+    from datetime import datetime, timezone
+
+    try:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _emit_bloqueio(tipo: str, platform: str | None, board_id: str | None = None,
+                   issue_id=None, **attrs) -> None:
+    """Proteção do sync: `falha`, `issue_bloqueada`, `plataforma_bloqueada`, `fatal`."""
+    if not telemetry.enabled():
+        return
+    telemetry.emit(telemetry.EV_SYNC_BLOQUEIO, {
+        "esteira.sync.bloqueio.tipo": tipo,
+        "esteira.board.plataforma": platform,
+        "esteira.board": board_id,
+        "esteira.issue": str(issue_id) if issue_id is not None else None,
+        **{f"esteira.sync.bloqueio.{k}": v for k, v in attrs.items()},
+    })
+
+
 def _key(board_id: str, issue_id) -> str:
     return f"{board_id}/{issue_id}"
 
@@ -214,6 +237,7 @@ class SyncCircuitBreaker:
                 log.error("SyncCircuitBreaker",
                           f"estado ilegível - reiniciando contadores: {exc}",
                           event="sync_circuit_breaker_state_reset")
+                telemetry.incidente("sync_breaker_estado_reiniciado")
                 state = {}
         else:
             state = {}
@@ -341,6 +365,8 @@ class SyncCircuitBreaker:
                 issue=str(issue_id), erro=error, tentativas=entry["attempts"],
                 agente_que_corrigiu=entry["agent"],
             )
+            _emit_bloqueio("fatal", platform, board_id, issue_id,
+                           tentativas=entry["attempts"], agente=entry["agent"])
             raise SyncCircuitBreakerFatal(
                 board_id, str(issue_id), error, entry["attempts"], entry["agent"]
             )
@@ -362,6 +388,9 @@ class SyncCircuitBreaker:
                 event="sync_circuit_breaker_failure", board=board_id,
                 issue=str(issue_id), falhas_consecutivas=entry["failures"],
             )
+            _emit_bloqueio("falha", platform, board_id, issue_id,
+                           falhas_consecutivas=entry["failures"],
+                           max_falhas=self._cfg.issue_max_failures)
             if entry["failures"] >= self._cfg.issue_max_failures:
                 self._block_issue(state, entry, board_id, issue_id, platform)
 
@@ -397,6 +426,10 @@ class SyncCircuitBreaker:
             bloqueios_consecutivos=entry["blocks"],
             bloqueado_ate=entry["blocked_until"], reaberto=reopened,
         )
+        _emit_bloqueio("issue_bloqueada", platform, board_id, issue_id,
+                       falhas_consecutivas=failures, bloqueios_consecutivos=entry["blocks"],
+                       duracao_s=self._cfg.issue_block_duration,
+                       bloqueado_ate=_iso_ts(entry["blocked_until"]), reaberto=reopened)
         if previous != OPEN:
             _emit_transition("issue", platform, previous, OPEN, board_id, issue_id)
         pentry = state["platforms"].setdefault(platform, _new_platform_entry())
@@ -423,6 +456,11 @@ class SyncCircuitBreaker:
             janela=self._cfg.platform_block_window,
             bloqueado_ate=pentry["blocked_until"], reaberto=reopened,
         )
+        _emit_bloqueio("plataforma_bloqueada", platform,
+                       issues_bloqueadas=len(pentry["blocked"]),
+                       janela_s=self._cfg.platform_block_window,
+                       duracao_s=self._cfg.platform_block_duration,
+                       bloqueado_ate=_iso_ts(pentry["blocked_until"]), reaberto=reopened)
         if previous != OPEN:
             _emit_transition("plataforma", platform, previous, OPEN)
 

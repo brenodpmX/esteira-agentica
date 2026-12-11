@@ -181,6 +181,11 @@ def preflight() -> None:
     ssh_ok, ssh_detail = _check_ssh()
     gh_ok, gh_detail = _check_gh()
     kiro_ok, kiro_detail = _check_kiro()
+    for credencial, ok in (("ssh", ssh_ok), ("gh", gh_ok), ("kiro", kiro_ok)):
+        telemetry.emit(telemetry.EV_PIPE_PREFLIGHT, {
+            "esteira.preflight.credencial": credencial,
+            "esteira.preflight.ok": bool(ok),
+        })
 
     # Emitir resultado de cada credencial
     if ssh_ok:

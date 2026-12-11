@@ -559,6 +559,8 @@ def check_config() -> dict:
     validate_registro(config)
     validate_agent_timeout(config)
     validate_safety(config)
+    from src.core.telemetry_config import validate_telemetria
+    validate_telemetria(config)
 
     # agent_circuit_break (#306): bloco opcional de RAIZ (fora de `boards`, que
     # enumera todo dict como board). Validado antes de qualquer alteração de

@@ -50,6 +50,9 @@ class GitHubBoardAdapter(BoardPort):
     _throttle_cooldown: datetime = None
     _throttle_file: str = ".pipe/throttle"
 
+    # Último rate limit visto nos headers, por recurso (core, graphql...)
+    _rate_limit: dict = None
+
     # Offline (sem conexão) - backoff de reconexão
     _offline_value: int = 1
     _offline_max: int = 300
@@ -158,6 +161,7 @@ class GitHubBoardAdapter(BoardPort):
         return {
             "throttle_s": self._throttle_value,
             "penalty_h": (self._penalty_value // 2) if active else 0,
+            "rate_limit": {k: dict(v) for k, v in (self._rate_limit or {}).items()},
         }
 
     def _save_throttle(self):
@@ -509,6 +513,12 @@ class GitHubBoardAdapter(BoardPort):
 
         remaining_int = int(remaining)
         limit_int = int(limit) if limit else 0
+        rate = dict(self._rate_limit or {})
+        rate[resource] = {
+            "remaining": remaining_int, "limit": limit_int,
+            "reset": int(reset) if reset and str(reset).isdigit() else None,
+        }
+        self._rate_limit = rate
         reset_str = ""
         if reset:
             try:

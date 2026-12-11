@@ -744,12 +744,17 @@ def test_ct_evt_14_incidente_cross_board(isolamento, request):
 
 
 def test_ct_evt_enum_nomes_pertencem_ao_contrato():
-    assert len(telemetry.EVENTOS) == 15
-    assert len(set(telemetry.EVENTOS)) == 15
+    # v1 congelado: a extensão só acrescenta nomes.
+    assert len(telemetry.EVENTOS_V1) == 15
+    assert telemetry.EVENTOS[:15] == telemetry.EVENTOS_V1
+    assert len(set(telemetry.EVENTOS)) == len(telemetry.EVENTOS)
     assert all(n.startswith("esteira.") for n in telemetry.EVENTOS)
-    assert set(telemetry.INCIDENTES) == {
+    assert set(telemetry.INCIDENTES_V1) == {
         "instance_lock_recusado", "preflight_falha", "steering_reescrito",
         "snapshot_restaurado", "arquivo_fantasma", "cross_board_bloqueado",
         "registro_execucao_falha"}
+    assert set(telemetry.INCIDENTES_V1) <= set(telemetry.INCIDENTES)
+    from src.core.telemetry_config import FAMILIAS
+    assert {telemetry.familia(n) for n in telemetry.EVENTOS} <= set(FAMILIAS)
     fora = {n for n in OBSERVADOS if n not in telemetry.EVENTOS}
     assert fora == set()

@@ -20,6 +20,7 @@ A política pertence AO NÚCLEO DE DECISÃO — não à camada de acesso ao prov
 
 from dataclasses import dataclass
 
+from src.core import telemetry
 from src.core.board import Board, PenaltyException
 from src.core.log import log
 
@@ -125,6 +126,17 @@ def _emit(attempt: WithdrawalAttempt) -> None:
             f"moved_count={attempt.moved_count} remaining_count={attempt.remaining_count}"
         )
         log.warning("ColumnWithdrawal", msg, **extra)
+    telemetry.emit(telemetry.EV_SYNC_RETIRADA_COLUNA, {
+        "esteira.board.plataforma": telemetry.board_platform(),
+        "esteira.board": attempt.board,
+        "esteira.coluna.de": attempt.source,
+        "esteira.coluna.para": attempt.destination,
+        "esteira.retirada.resultado": attempt.result,
+        "esteira.retirada.motivo": attempt.reason,
+        "esteira.retirada.inicial": attempt.initial_count,
+        "esteira.retirada.movidas": attempt.moved_count,
+        "esteira.retirada.restantes": attempt.remaining_count,
+    })
 
 
 def _validate_destination(

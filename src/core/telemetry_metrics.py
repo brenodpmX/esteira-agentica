@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -14,7 +16,7 @@ DEAD_LETTER_CATEGORIES = ("definitivo", "definitivo_cli", "transitorio_esgotado"
                           "corrigivel_pelo_agente")
 BREAKER_VALUE = {"closed": 0, "half_open": 1, "open": 2}
 
-METRICAS = (
+METRICAS_V1 = (
     "esteira.board.throttle",
     "esteira.board.penalty",
     "esteira.sync.circuit_breaker.estado",
@@ -27,6 +29,66 @@ METRICAS = (
     "esteira.sync.dead_letter.total",
     "esteira.sync.orfaos.total",
 )
+
+# Extensão do contrato v1 (aditiva).
+METRICAS_EXTENSAO = (
+    "esteira.board.rate_limit.restante",
+    "esteira.board.rate_limit.limite",
+    "esteira.board.rate_limit.reset_s",
+    "esteira.board.issues",
+    "esteira.board.issues.need_human",
+    "esteira.agente.execucao.em_andamento",
+    "esteira.pipe.uptime",
+    "esteira.pipe.ultimo_ciclo.idade",
+    "process.cpu.time",
+    "process.memory.usage",
+    "process.thread.count",
+)
+
+METRICAS = METRICAS_V1 + METRICAS_EXTENSAO
+
+NEED_HUMAN_LABEL = "need_human"
+
+# Estado vivo do processo, lido pelos gauges na thread do exportador.
+_estado_lock = threading.Lock()
+_estado: dict = {"inicio": time.time(), "execucao": None, "ultimo_ciclo": None}
+
+
+def execucao_iniciada(board_id, col_id, agent_id, clock=time.time) -> None:
+    with _estado_lock:
+        _estado["execucao"] = {"inicio": clock(), "board": board_id, "coluna": col_id,
+                               "agente": agent_id}
+
+
+def execucao_terminada() -> None:
+    with _estado_lock:
+        _estado["execucao"] = None
+
+
+def ciclo_concluido(clock=time.time) -> None:
+    with _estado_lock:
+        _estado["ultimo_ciclo"] = clock()
+
+
+def reset_estado(clock=time.time) -> None:
+    with _estado_lock:
+        _estado.update({"inicio": clock(), "execucao": None, "ultimo_ciclo": None})
+
+
+def _rss_bytes() -> int | None:
+    """Memória residente atual (Linux /proc); fallback no pico do getrusage."""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as f:
+            pages = int(f.read().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError, AttributeError):
+        pass
+    try:
+        import resource
+
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+    except Exception:
+        return None
 
 
 def _read_json(path: Path):
@@ -205,6 +267,90 @@ class MetricReaders:
         boards = set(_board_ids(self._config)) | set(counts)
         return [(counts.get(b, 0), {"esteira.board": b}) for b in sorted(boards)]
 
+    # ── Extensão do contrato v1 ───────────────────────────────────────────────
+
+    def _rate_limit_rows(self):
+        rate = self._rate_state().get("rate_limit") or {}
+        plat = self._platform()
+        return [(recurso, dados, {"esteira.board.plataforma": plat,
+                                  "esteira.board.rate_limit.recurso": recurso})
+                for recurso, dados in sorted(rate.items()) if isinstance(dados, dict)]
+
+    def rate_limit_restante(self):
+        return [(d["remaining"], a) for _, d, a in self._rate_limit_rows()
+                if d.get("remaining") is not None]
+
+    def rate_limit_limite(self):
+        return [(d["limit"], a) for _, d, a in self._rate_limit_rows() if d.get("limit")]
+
+    def rate_limit_reset(self):
+        now = self._clock()
+        return [(max(0.0, d["reset"] - now), a) for _, d, a in self._rate_limit_rows()
+                if d.get("reset") is not None]
+
+    def _snapshot_issues(self):
+        from src.core.snapshot import BOARDS_DIR
+
+        for board in _board_ids(self._config):
+            raw = _read_json(BOARDS_DIR / board / "snapshot.json")
+            issues = raw.get("issues") if isinstance(raw, dict) else None
+            for issue in issues if isinstance(issues, list) else []:
+                if isinstance(issue, dict):
+                    yield board, issue
+
+    @staticmethod
+    def _estado_issue(issue: dict) -> str:
+        if issue.get("archived"):
+            return "arquivada"
+        return "fechada" if (issue.get("state") or "open") == "closed" else "aberta"
+
+    def board_issues(self):
+        counts = Counter((b, i.get("column") or "", self._estado_issue(i))
+                         for b, i in self._snapshot_issues())
+        return [(n, {"esteira.board": b, "esteira.coluna": c, "esteira.issue.estado": e})
+                for (b, c, e), n in sorted(counts.items())]
+
+    def board_issues_need_human(self):
+        counts = Counter()
+        for b, i in self._snapshot_issues():
+            counts[(b, i.get("column") or "")] += 0
+            if NEED_HUMAN_LABEL in (i.get("labels") or []):
+                counts[(b, i.get("column") or "")] += 1
+        return [(n, {"esteira.board": b, "esteira.coluna": c})
+                for (b, c), n in sorted(counts.items())]
+
+    def execucao_em_andamento(self):
+        with _estado_lock:
+            atual = dict(_estado["execucao"]) if _estado["execucao"] else None
+        if not atual:
+            return [(0.0, {})]
+        return [(max(0.0, self._clock() - atual["inicio"]),
+                 {"esteira.board": atual["board"], "esteira.coluna": atual["coluna"],
+                  "gen_ai.agent.id": atual["agente"]})]
+
+    def uptime(self):
+        with _estado_lock:
+            inicio = _estado["inicio"]
+        return [(max(0.0, self._clock() - inicio), {})]
+
+    def ultimo_ciclo_idade(self):
+        with _estado_lock:
+            ultimo = _estado["ultimo_ciclo"]
+        if ultimo is None:
+            return []
+        return [(max(0.0, self._clock() - ultimo), {})]
+
+    def cpu_time(self):
+        t = os.times()
+        return [(t.user, {"cpu.mode": "user"}), (t.system, {"cpu.mode": "system"})]
+
+    def memory_usage(self):
+        rss = _rss_bytes()
+        return [] if rss is None else [(rss, {})]
+
+    def thread_count(self):
+        return [(threading.active_count(), {})]
+
     def specs(self):
         return (
             ("esteira.board.throttle", "s", "segundos de espera atuais entre chamadas ao board", self.throttle),
@@ -218,6 +364,17 @@ class MetricReaders:
             ("esteira.sync.fila.idade_maxima", "s", "idade do item mais antigo da fila", self.fila_idade_maxima),
             ("esteira.sync.dead_letter.total", "{item}", "entradas no dead-letter", self.dead_letter_total),
             ("esteira.sync.orfaos.total", "{arquivo}", "arquivos órfãos registrados", self.orfaos_total),
+            ("esteira.board.rate_limit.restante", "{requisicao}", "requisições restantes na janela do rate limit do board (último header visto)", self.rate_limit_restante),
+            ("esteira.board.rate_limit.limite", "{requisicao}", "tamanho da janela do rate limit do board", self.rate_limit_limite),
+            ("esteira.board.rate_limit.reset_s", "s", "segundos até a janela do rate limit reiniciar", self.rate_limit_reset),
+            ("esteira.board.issues", "{issue}", "issues conhecidas por board, coluna e estado (snapshot local)", self.board_issues),
+            ("esteira.board.issues.need_human", "{issue}", "issues com need_human por board e coluna", self.board_issues_need_human),
+            ("esteira.agente.execucao.em_andamento", "s", "duração da execução de agente em curso; 0 sem execução", self.execucao_em_andamento),
+            ("esteira.pipe.uptime", "s", "tempo desde o início do processo", self.uptime),
+            ("esteira.pipe.ultimo_ciclo.idade", "s", "segundos desde o fim da última volta do loop", self.ultimo_ciclo_idade),
+            ("process.cpu.time", "s", "tempo de CPU do processo por modo (acumulado)", self.cpu_time),
+            ("process.memory.usage", "By", "memória residente do processo", self.memory_usage),
+            ("process.thread.count", "{thread}", "threads ativas do processo", self.thread_count),
         )
 
 

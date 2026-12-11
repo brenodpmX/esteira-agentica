@@ -244,6 +244,7 @@ def board_startup_sync(config: dict):
                 sync_remote(board_id, board, queue)
                 break
             except PenaltyException as e:
+                cycle_info["desfecho"] = "penalty"
                 back_at = (datetime.now() + timedelta(seconds=e.wait_seconds)).strftime('%H:%M:%S')
                 log.warning("Board", f"Rate limit em '{board_id}' - retoma às {back_at}")
                 time.sleep(e.wait_seconds)
@@ -772,12 +773,19 @@ def call_agent(config: dict, task: dict | None, escalation_errors: str | None = 
     base_attrs = _execution_base_attributes(params, issue, record)
     inicio = time.time()
     with telemetry.span(f"invoke_agent {params.agent_name}", base_attrs) as span:
+        telemetry.emit(telemetry.EV_DESPACHO, {
+            **base_attrs,
+            "esteira.participacao.intencao": issue.get("participation_intent"),
+        })
+        telemetry_metrics.execucao_iniciada(board_id, col_id, params.agent_id)
         try:
             result = _dispatch_with_recovery(config, adapter, params, board_id, col_id)
         except (Exception, KeyboardInterrupt) as exc:
+            telemetry_metrics.execucao_terminada()
             _emit_execution(span, base_attrs, params, issue, None, None, False,
                             inicio, time.time(), error=exc)
             raise
+        telemetry_metrics.execucao_terminada()
         fim = time.time()
 
         avancou = _issue_advanced(board_id, col_id, issue)
@@ -1043,6 +1051,7 @@ def _admit_circuit_break(config: dict, board_id: str, col_id: str, issue: dict) 
             event="agent_circuit_break_admission_error",
             board_id=board_id, issue_id=str(issue_id),
         )
+        telemetry.incidente("circuit_break_admissao_erro", board=board_id, issue=issue_id)
         return False
     return decision.admitted
 
@@ -1120,6 +1129,23 @@ def _log_execution_outcome(board_id: str, issue_id, result) -> None:
     )
 
 
+def _emit_retry(params, board_id: str, col_id: str, tipo: str, tentativa: int,
+                max_tentativas: int, origem, backoff_s: int | None = None) -> None:
+    """Retry inline de não-inicialização (`nova_tentativa`) ou limite esgotado."""
+    if not telemetry.enabled():
+        return
+    telemetry.emit(telemetry.EV_RETRY, {
+        **telemetry.contexto(board=board_id, coluna=col_id, issue=params.issue_id),
+        "esteira.retry.tipo": tipo,
+        "esteira.execucao.tentativas": tentativa,
+        "esteira.retry.max_tentativas": max_tentativas,
+        "esteira.retry.backoff_s": backoff_s,
+        "esteira.execucao.origem": origem,
+        "esteira.ia.plataforma": getattr(params, "platform", None),
+        "gen_ai.agent.id": getattr(params, "agent_id", None),
+    })
+
+
 def _dispatch_with_recovery(config: dict, adapter, params, board_id: str,
                             col_id: str):
     """Despacha o agente com recuperação segura de interrupção (issue #303).
@@ -1181,6 +1207,8 @@ def _dispatch_with_recovery(config: dict, adapter, params, board_id: str,
             event="retry_definite_not_started", tentativa=tentativa,
             backoff=int(espera), causa=result.causa, origem=result.origem,
         )
+        _emit_retry(params, board_id, col_id, "nova_tentativa", tentativa,
+                    retry.max_tentativas, result.origem, backoff_s=int(espera))
         time.sleep(int(espera))
 
     # Esgotou o limite de tentativas em DEFINITE_NOT_STARTED → falha persistente.
@@ -1191,6 +1219,8 @@ def _dispatch_with_recovery(config: dict, adapter, params, board_id: str,
         event="retry_exhausted", tentativas=retry.max_tentativas,
         ultima_causa=ultima_causa,
     )
+    _emit_retry(params, board_id, col_id, "esgotado", retry.max_tentativas,
+                retry.max_tentativas, result.origem if result else None)
     return execution.ExecutionResult(
         classe=execution.FALHA_PERSISTENTE,
         output=result.output if result else "",
@@ -1214,20 +1244,28 @@ _telemetry_state: dict = {"revision": None, "snapshot_day": None}
 
 
 def setup_telemetry(config: dict) -> None:
-    port = otel_telemetry.build(config)
-    telemetry.configure(port, board_platform=(config.get("boards") or {}).get("platform"))
+    from src.core import telemetry_config
+
+    env = telemetry_config.resolve(config)
+    port = otel_telemetry.build(config, env)
+    telemetry.configure(port, board_platform=(config.get("boards") or {}).get("platform"),
+                        environ=env)
     if port is None:
-        log.trace("Telemetria", "telemetria desligada (sem OTEL_EXPORTER_OTLP_ENDPOINT "
-                  "ou OTEL_SDK_DISABLED=true)", event="telemetria_desligada")
+        log.trace("Telemetria", "telemetria desligada (sem telemetria.servidor/porta no "
+                  "pipe.yml nem OTEL_EXPORTER_OTLP_ENDPOINT, telemetria.ativa: false ou "
+                  "OTEL_SDK_DISABLED=true)", event="telemetria_desligada")
         return
     attrs = port.resource_attributes
+    off = sorted(telemetry_config.familias_desligadas(env))
     log.info(
         "Telemetria",
         f"telemetria ligada - service.instance.id={attrs.get(telemetry.INSTANCE_ATTR)} "
         f"esteira.pipe.nome={attrs.get(telemetry.PIPE_NOME_ATTR)} "
-        f"endpoint={telemetry.endpoint_for_log()}",
+        f"endpoint={telemetry.endpoint_for_log(env)} protocolo={otel_telemetry.protocol(env)}"
+        + (f" familias_desligadas={','.join(off)}" if off else ""),
         event="telemetria_ligada",
     )
+    emit_config(config)
 
 
 def _revision() -> str | None:
@@ -1248,15 +1286,88 @@ def emit_lifecycle(fase: str) -> None:
     })
 
 
-def emit_cycle(started: float, had_changes: bool, slept) -> None:
+def emit_cycle(started: float, had_changes: bool, slept, info: dict | None = None) -> None:
+    """Fim de uma volta do loop.
+
+    `info` (opcional) traz o que a volta fez: board da rotação, desfecho
+    (`tarefa`, `sem_tarefa`, `mudancas`, `fila_pendente`, `escalacao`,
+    `auto_avanco`, `penalty`, `erro`, `encerramento`) e a duração das fases.
+    """
     if not telemetry.enabled():
         return
     slept = slept if isinstance(slept, (int, float)) else 0
+    info = info or {}
     telemetry.emit(telemetry.EV_PIPE_CICLO, {
         "esteira.ciclo.duracao_s": max(0.0, time.monotonic() - started - slept),
         "esteira.ciclo.houve_mudanca": bool(had_changes),
         "esteira.ciclo.dormiu_s": slept,
+        "esteira.board": info.get("board"),
+        "esteira.ciclo.desfecho": info.get("desfecho"),
+        "esteira.ciclo.mudancas_locais": info.get("mudancas_locais"),
+        "esteira.ciclo.mudancas_remotas": info.get("mudancas_remotas"),
+        "esteira.ciclo.escalacoes": info.get("escalacoes"),
+        "esteira.ciclo.descoberta_s": info.get("descoberta_s"),
+        "esteira.ciclo.fila_s": info.get("fila_s"),
+        "esteira.ciclo.tarefa_s": info.get("tarefa_s"),
+        "error.type": info.get("error.type"),
     })
+
+
+def _config_fingerprint(config: dict) -> str:
+    import hashlib
+    import json
+
+    raw = json.dumps(config, sort_keys=True, default=str, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def emit_config(config: dict) -> None:
+    """Retrato da configuração ativa no startup: só contagens, ids e chaves ligadas.
+
+    O hash permite ao consumidor detectar mudança de configuração entre
+    execuções sem receber o conteúdo do pipe.yml.
+    """
+    if not telemetry.enabled():
+        return
+    from src.core.config import resolve_retry
+    from src.core.consumption_limit import LIMITS_KEY
+
+    try:
+        boards = {bid: cfg for bid, cfg in (config.get("boards") or {}).items()
+                  if bid != "platform" and isinstance(cfg, dict)}
+        colunas = [c for b in boards.values() for c in (b.get("columns") or {}).values()
+                   if isinstance(c, dict)]
+        agents = config.get("agents") or {}
+        n_agentes = sum(1 for plat in agents.values() if isinstance(plat, dict)
+                        for aid in plat if aid != LIMITS_KEY)
+        com_limite = sorted(pid for pid, plat in agents.items()
+                            if isinstance(plat, dict) and plat.get(LIMITS_KEY))
+        sync_cfg = config.get("sync") or {}
+        registro = config.get("registro") or {}
+        telemetry.emit(telemetry.EV_PIPE_CONFIG, {
+            "esteira.board.plataforma": telemetry.board_platform(),
+            "esteira.config.hash": _config_fingerprint(config),
+            "esteira.config.boards": sorted(boards),
+            "esteira.config.boards.total": len(boards),
+            "esteira.config.colunas.total": len(colunas),
+            "esteira.config.colunas.com_agente": sum(1 for c in colunas if c.get("agent")),
+            "esteira.config.agentes.total": n_agentes,
+            "esteira.config.ia.plataformas": sorted(agents),
+            "esteira.config.ia.plataformas_com_limite": com_limite,
+            "esteira.config.sleep_s": config.get("sleep"),
+            "esteira.config.agent_timeout_s": resolve_agent_timeout(config),
+            "esteira.config.retry.max_tentativas": resolve_retry(config).max_tentativas,
+            "esteira.config.registro.retencao_dias": registro.get("retencao_dias"),
+            "esteira.config.agent_circuit_break": "agent_circuit_break" in config,
+            "esteira.config.sync_circuit_breaker": "circuit_breaker" in sync_cfg,
+            "esteira.config.sync.max_attempts": sync_cfg.get("max_attempts"),
+            "esteira.config.cross_board_parent_links":
+                (config.get("safety") or {}).get("cross_board_parent_links", "enabled"),
+            "esteira.config.file_sync.boards": sorted(
+                bid for bid, b in boards.items() if b.get("file-sync")),
+        })
+    except Exception:
+        return
 
 
 def emit_daily_snapshot(config: dict, today=None) -> bool:
@@ -1363,26 +1474,37 @@ def main():
             cycle_started = time.monotonic()
             had_changes = False
             slept = 0
+            cycle_info: dict = {}
             try:
                 emit_daily_snapshot(config)
                 current_board = board_ids[index]
+                cycle_info["board"] = current_board
 
                 # Fase 1: Descoberta
                 # 1a. Local (up) em TODOS os boards — efeitos colaterais de agentes
                 #     são cross-board (ex.: issue bloqueante criada em outro board).
+                phase_started = time.monotonic()
                 local_changes = detect_local_all(config)
                 # 1b. Remota (down) apenas no board atual da rotação priorizada.
                 remote_changes = sync_remote_board(current_board, config)
                 had_changes = local_changes or remote_changes
+                cycle_info["descoberta_s"] = time.monotonic() - phase_started
+                cycle_info["mudancas_locais"] = bool(local_changes)
+                cycle_info["mudancas_remotas"] = bool(remote_changes)
 
+                phase_started = time.monotonic()
                 escalations = process_queue(config)
+                cycle_info["fila_s"] = time.monotonic() - phase_started
                 if escalations:
+                    cycle_info["desfecho"] = "escalacao"
+                    cycle_info["escalacoes"] = len(escalations)
                     escalate_pending(config, escalations)
                     index = 0
                     continue
 
                 queue = ChangeQueue()
                 if had_changes or (queue.size() > 0 and queue_has_actionable(config, queue)):
+                    cycle_info["desfecho"] = "mudancas" if had_changes else "fila_pendente"
                     index = 0
                     continue
 
@@ -1390,6 +1512,7 @@ def main():
                 task = keep_task(current_board, config)
 
                 if task is AUTO_ADVANCED:
+                    cycle_info["desfecho"] = "auto_avanco"
                     # Auto-advance local: mantém o board atual (não avança nem
                     # reinicia em 0). A próxima iteração força a descoberta deste
                     # board (detect_local_all + sync_remote_board + process_queue),
@@ -1397,29 +1520,42 @@ def main():
                     # deixando-o realmente pronto antes de selecionar a tarefa.
                     continue
                 elif task:
-                    call_agent(config, task)
+                    cycle_info["desfecho"] = "tarefa"
+                    phase_started = time.monotonic()
+                    try:
+                        call_agent(config, task)
+                    finally:
+                        cycle_info["tarefa_s"] = time.monotonic() - phase_started
                     index = 0
                 else:
                     # Nenhuma tarefa neste board, avança para o próximo
+                    cycle_info["desfecho"] = "sem_tarefa"
                     index += 1
                     if index >= len(board_ids):
                         index = 0
                         slept = sleep_time(config)
 
             except PenaltyException as e:
+                cycle_info["desfecho"] = "penalty"
                 back_at = (datetime.now() + timedelta(seconds=e.wait_seconds)).strftime('%H:%M:%S')
                 log.warning("Pipe", f"Penalty - aguardando até {back_at}")
                 time.sleep(e.wait_seconds)
                 slept = e.wait_seconds
             except KeyboardInterrupt:
+                cycle_info["desfecho"] = "encerramento"
                 log.info("Pipe", "Interrompido pelo usuário")
                 running = False
             except _Shutdown:
+                cycle_info["desfecho"] = "encerramento"
                 log.info("Pipe", "Interrompido (SIGTERM) - encerrando de forma limpa")
                 running = False
             except SyncCircuitBreakerFatal:
+                cycle_info["desfecho"] = "erro"
+                cycle_info["error.type"] = "SyncCircuitBreakerFatal"
                 raise SystemExit(1)
             except SnapshotIntegrityError as e:
+                cycle_info["desfecho"] = "erro"
+                cycle_info["error.type"] = "SnapshotIntegrityError"
                 log.error(
                     "Pipe",
                     f"[{e.board_id}] Falha fatal ao restaurar integridade do snapshot "
@@ -1427,11 +1563,14 @@ def main():
                 )
                 raise
             except Exception as e:
+                cycle_info["desfecho"] = "erro"
+                cycle_info["error.type"] = type(e).__name__
                 log.error("Pipe", f"Erro no ciclo (não fatal): {e}")
                 time.sleep(config.get("sleep", 60))
                 slept = config.get("sleep", 60)
             finally:
-                emit_cycle(cycle_started, had_changes, slept)
+                telemetry_metrics.ciclo_concluido()
+                emit_cycle(cycle_started, had_changes, slept, cycle_info)
     finally:
         shutdown_telemetry()
         lock.release()

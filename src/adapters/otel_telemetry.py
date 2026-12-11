@@ -218,8 +218,19 @@ class OtelTelemetry(telemetry.TelemetryPort):
         worker.join(timeout_s)
 
 
-def _otlp_exporters(proto: str, environ):
-    timeout = EXPORT_TIMEOUT_S
+def _signal_url(base: str, signal: str) -> str:
+    """URL HTTP de um sinal a partir do endpoint base (regra do OTLP/HTTP).
+
+    Acrescenta `/v1/<sinal>` ao caminho, preservando query string.
+    """
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(base)
+    path = f"{parts.path.rstrip('/')}/v1/{signal}"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _otlp_exporters_from_sdk_env(proto: str, timeout: float):
     if proto == "grpc":
         from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
         from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
@@ -232,8 +243,42 @@ def _otlp_exporters(proto: str, environ):
             OTLPMetricExporter(timeout=timeout))
 
 
+def _otlp_exporters(proto: str, environ):
+    """Exportadores com o endpoint efetivo (pipe.yml ou OTEL_EXPORTER_OTLP_ENDPOINT).
+
+    O endpoint vai explícito porque o SDK, sozinho, só lê `os.environ`. Os
+    cabeçalhos (`OTEL_EXPORTER_OTLP_HEADERS`) continuam lidos pelo SDK.
+    """
+    timeout = EXPORT_TIMEOUT_S
+    base = (environ.get(telemetry.ENDPOINT_ENV) or "").strip()
+    if not base:
+        return _otlp_exporters_from_sdk_env(proto, timeout)
+    if proto == "grpc":
+        from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+        from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
+        from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+
+        insecure = not base.lower().startswith("https://")
+        return (OTLPSpanExporter(endpoint=base, insecure=insecure, timeout=timeout),
+                OTLPLogExporter(endpoint=base, insecure=insecure, timeout=timeout),
+                OTLPMetricExporter(endpoint=base, insecure=insecure, timeout=timeout))
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+    return (OTLPSpanExporter(endpoint=_signal_url(base, "traces"), timeout=timeout),
+            OTLPLogExporter(endpoint=_signal_url(base, "logs"), timeout=timeout),
+            OTLPMetricExporter(endpoint=_signal_url(base, "metrics"), timeout=timeout))
+
+
 def build(config: dict, environ=None) -> OtelTelemetry | None:
-    env = os.environ if environ is None else environ
+    """Monta o exportador OTLP; `environ` são as variáveis efetivas.
+
+    Sem `environ`, resolve a seção `telemetria` do pipe.yml sobre `os.environ`.
+    """
+    from src.core import telemetry_config
+
+    env = telemetry_config.resolve(config) if environ is None else environ
     if disabled(env):
         return None
     try:
@@ -241,14 +286,16 @@ def build(config: dict, environ=None) -> OtelTelemetry | None:
 
         install_warning_handler(ExportWarningHandler())
         span_exporter, log_exporter, metric_exporter = _otlp_exporters(protocol(env), env)
-        reader = PeriodicExportingMetricReader(
-            metric_exporter, export_interval_millis=_metric_interval_ms(env),
-            export_timeout_millis=EXPORT_TIMEOUT_MS,
-        )
+        readers = []
+        if not telemetry_config.flag(env, telemetry_config.METRICAS_OFF_ENV):
+            readers.append(PeriodicExportingMetricReader(
+                metric_exporter, export_interval_millis=_metric_interval_ms(env),
+                export_timeout_millis=EXPORT_TIMEOUT_MS,
+            ))
         return OtelTelemetry(
             telemetry.resource_attributes(config, env),
             span_exporter=span_exporter, log_exporter=log_exporter,
-            metric_readers=[reader],
+            metric_readers=readers,
         )
     except Exception as exc:
         log.warning(
