@@ -143,3 +143,25 @@ class TestResolvePolicy:
         assert policy.active is True
         assert policy.executions == 5
         assert policy.window == 3600
+
+
+class TestBlockDuration:
+    """#358: `block_duration` opcional; ausente, o circuito usa `window`."""
+
+    def test_aceita_block_duration(self):
+        validate_agent_circuit_break(
+            {"agent_circuit_break": {"executions": 3, "window": 600, "block_duration": 60}})
+
+    @pytest.mark.parametrize("valor", [0, -1, True, 1.5, "60"])
+    def test_rejeita_block_duration_invalido(self, valor):
+        cfg = {"agent_circuit_break": {"executions": 3, "window": 600, "block_duration": valor}}
+        with pytest.raises(ConfigError, match=r"agent_circuit_break\.block_duration"):
+            validate_agent_circuit_break(cfg)
+
+    def test_ausente_vale_a_janela(self):
+        from src.core.agent_circuit_break import resolve_policy
+        policy = resolve_policy({"agent_circuit_break": {"executions": 3, "window": 600}})
+        assert policy.duration == 600
+        policy = resolve_policy(
+            {"agent_circuit_break": {"executions": 3, "window": 600, "block_duration": 60}})
+        assert policy.duration == 60

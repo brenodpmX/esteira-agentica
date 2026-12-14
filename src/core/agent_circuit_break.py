@@ -1,19 +1,24 @@
-"""Limitador de reexecuções de agente por contexto (issue #306).
+"""Limitador de reexecuções de agente por contexto (issues #306 e #358).
 
 Mecanismo opt-in e complementar ao cooldown (`boards.rerun_cooldown`): enquanto
 o cooldown apenas ESPAÇA reexecuções da mesma issue no mesmo
 `(board, coluna, issue)`, este limitador impõe um TETO de execuções por janela
-de tempo. Ao atingir o limite, bloqueia a próxima execução ANTES de ela começar,
-marca a issue com `need_human`, publica um comentário acionável idempotente e
-zera a franquia do contexto (de modo que a remoção de `need_human` conceda uma
-nova franquia completa).
+de tempo. Ao atingir o limite, a próxima execução não começa e o circuito da
+issue ABRE: ela fica indisponível por `block_duration` segundos (#358 — sem
+need_human nem comentário; um fim de créditos não obriga mais o humano a revisar
+cada issue que tentou executar).
+
+Vencido o prazo, o circuito fica MEIO ABERTO: a issue volta a ser escolhida e a
+primeira execução decide. Sucesso fecha o circuito e zera a contagem; falha
+reabre o circuito e o prazo recomeça.
 
 Fonte única da contagem (nota de integração #307/#315): este módulo é a ÚNICA
 fonte de verdade para "quantas execuções houve neste contexto". Toda entrega de
 uma issue ao agente é contabilizada aqui, no instante da entrega, independente do
-resultado.
+resultado. Uma entrega que não acha agente disponível (AGENTE INDISPONÍVEL, #358)
+também conta.
 
-Contratos (ver issue #306 / casos de teste):
+Contratos:
 - Identidade do contexto: `(board, coluna, issue)`. Mudar de coluna é contexto
   novo, sem herança (há no máximo um contexto ativo por `(board, issue)`).
 - Janela: só contam ocorrências com idade ESTRITAMENTE menor que `T` (idade `==T`
@@ -24,9 +29,6 @@ Contratos (ver issue #306 / casos de teste):
   arquivo JSON local protegido; conteúdo nunca exposto a agente/comentário/log.
 - Fail-closed: falha ao persistir a ocorrência ou estado corrompido NEGA a
   admissão da issue (não executa) — nunca assume contagem vazia.
-- Ordem obrigatória do bloqueio: (1) persistir evento + esvaziar ocorrências;
-  (2) aplicar `need_human`; (3) publicar comentário só se o marcador ausente;
-  (4) reconciliar; (5) manter execução negada até sinalização reconciliada.
 """
 
 from __future__ import annotations
@@ -40,7 +42,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.core import telemetry
-from src.core.commands import NEED_HUMAN_LABEL
 from src.core.log import log
 
 # Arquivo de estado interno protegido (entra em PROTECTED_PATHS — src/core/agent.py).
@@ -49,14 +50,12 @@ STATE_FILE = Path(".pipe/agentCircuitBreak.json")
 # Versão do formato lógico do estado persistido.
 STATE_VERSION = 1
 
-# Marcador técnico oculto do comentário de bloqueio (idempotência). Carrega
-# APENAS o event_id — nunca conteúdo sensível.
-COMMENT_MARKER_PREFIX = "agent-circuit-break:"
+# Passos do circuito da issue (atributo `esteira.circuit_break.passo`).
+STEP_OPENED = "aberto"
+STEP_REOPENED = "reaberto"
+STEP_CLOSED = "fechado"
 
-# Progresso da sinalização (máquina de estados do `trip`).
-STEP_PERSISTED = "persisted"      # evento persistido, label ainda não aplicada
-STEP_LABELED = "labeled"          # label aplicada, comentário pendente
-STEP_SIGNALED = "signaled"        # label + comentário confirmados (reconciliado)
+_FIELDS = ("executions", "window", "block_duration")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -65,25 +64,32 @@ STEP_SIGNALED = "signaled"        # label + comentário confirmados (reconciliad
 
 @dataclass
 class CircuitBreakPolicy:
-    """Política resolvida do limitador. `active=False` quando o bloco é ausente."""
+    """Política resolvida do limitador. `active=False` quando o bloco é ausente.
+
+    `block_duration` ausente na config vale o mesmo que `window`.
+    """
     active: bool
     executions: int | None = None
     window: int | None = None
+    block_duration: int | None = None
+
+    @property
+    def duration(self) -> int:
+        return self.block_duration or self.window
 
 
 def validate_agent_circuit_break(config: dict) -> None:
-    """Valida a chave opcional de raiz `agent_circuit_break` (issue #306).
+    """Valida a chave opcional de raiz `agent_circuit_break` (#306/#358).
 
     Importa `ConfigError` localmente para evitar ciclo de importação com
     `src.core.config` (que chama esta função em `check_config`).
 
     Regras (cada violação levanta ConfigError citando o caminho completo):
     - ausência do bloco é válida (política inativa);
-    - se presente, deve ser um mapa com EXATAMENTE `executions` e `window`
-      (ambos obrigatórios juntos); campos desconhecidos são rejeitados;
-    - `executions`: inteiro >= 1 (bool rejeitado ANTES de int — True/False são
-      instâncias de int em Python);
-    - `window`: inteiro >= 1 (segundos; bool rejeitado antes de int).
+    - se presente, deve ser um mapa com `executions` e `window` (obrigatórios
+      juntos) e `block_duration` opcional; campos desconhecidos são rejeitados;
+    - os três: inteiro >= 1 (segundos para `window`/`block_duration`; bool
+      rejeitado ANTES de int — True/False são instâncias de int em Python).
     """
     from src.core.config import ConfigError
 
@@ -97,26 +103,19 @@ def validate_agent_circuit_break(config: dict) -> None:
             f"(valor recebido: {block!r})"
         )
 
-    # Campos desconhecidos rejeitados (citando o caminho do campo indevido).
-    known = {"executions", "window"}
     for key in block:
-        if key not in known:
+        if key not in _FIELDS:
             raise ConfigError(
                 f"agent_circuit_break.{key}: campo desconhecido "
-                f"(permitidos: 'executions', 'window')"
+                f"(permitidos: 'executions', 'window', 'block_duration')"
             )
 
-    # Obrigatoriedade conjunta: se o bloco existe, exige ambos.
-    if "executions" not in block:
-        raise ConfigError(
-            "agent_circuit_break.executions: campo obrigatório quando o bloco "
-            "'agent_circuit_break' está presente"
-        )
-    if "window" not in block:
-        raise ConfigError(
-            "agent_circuit_break.window: campo obrigatório quando o bloco "
-            "'agent_circuit_break' está presente"
-        )
+    for key in ("executions", "window"):
+        if key not in block:
+            raise ConfigError(
+                f"agent_circuit_break.{key}: campo obrigatório quando o bloco "
+                f"'agent_circuit_break' está presente"
+            )
 
     executions = block["executions"]
     if isinstance(executions, bool) or not isinstance(executions, int) or executions < 1:
@@ -125,12 +124,15 @@ def validate_agent_circuit_break(config: dict) -> None:
             f"(valor recebido: {executions!r})"
         )
 
-    window = block["window"]
-    if isinstance(window, bool) or not isinstance(window, int) or window < 1:
-        raise ConfigError(
-            f"agent_circuit_break.window: deve ser inteiro >= 1 (segundos) "
-            f"(valor recebido: {window!r})"
-        )
+    for key in ("window", "block_duration"):
+        if key not in block:
+            continue
+        value = block[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ConfigError(
+                f"agent_circuit_break.{key}: deve ser inteiro >= 1 (segundos) "
+                f"(valor recebido: {value!r})"
+            )
 
 
 def resolve_policy(config: dict) -> CircuitBreakPolicy:
@@ -146,6 +148,7 @@ def resolve_policy(config: dict) -> CircuitBreakPolicy:
         active=True,
         executions=block["executions"],
         window=block["window"],
+        block_duration=block.get("block_duration"),
     )
 
 
@@ -246,8 +249,14 @@ def _get_or_reset_context(data: dict, board_id: str, col_id: str, issue_id) -> d
     ctx = data["active_contexts"].get(key)
     if ctx is None or ctx.get("column") != col_id:
         # Transição de coluna (ou primeiro registro): substitui por contexto vazio.
-        ctx = {"column": col_id, "occurrences": [], "trip": None}
+        ctx = {"column": col_id, "occurrences": [], "blocked_until": None}
         data["active_contexts"][key] = ctx
+    # Formato anterior (#306): o bloqueio vivia em `trip` e era segurado pela
+    # label need_human. Esse bloqueio é descartado; issues que já receberam a
+    # label continuam com ela até alguém removê-la.
+    ctx.pop("trip", None)
+    ctx.setdefault("occurrences", [])
+    ctx.setdefault("blocked_until", None)
     return ctx
 
 
@@ -260,7 +269,7 @@ def _count_within_window(occurrences: list, now: float, window: int) -> int:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Admissão: contagem no instante da entrega + decisão de bloqueio
+# Admissão: contagem no instante da entrega + circuito da issue
 # ══════════════════════════════════════════════════════════════════════════════
 
 @dataclass
@@ -269,54 +278,70 @@ class AdmissionDecision:
 
     - `admitted`: True se o agente pode ser despachado; False se bloqueado ou
       negado por falha fechada.
-    - `blocked`: True quando a negação é por bloqueio de limite (teto atingido).
-    - `event_id`: id do evento de bloqueio (quando `blocked`).
+    - `blocked`: True quando a negação é por circuito aberto.
+    - `half_open`: True quando a entrega é a execução de teste do circuito meio
+      aberto (o resultado dela fecha ou reabre o circuito).
+    - `event_id`: id do evento de abertura (quando o circuito abriu agora).
     """
     admitted: bool
     blocked: bool = False
+    half_open: bool = False
     event_id: str | None = None
 
 
-class CircuitBreaker:
-    """Núcleo do limitador: contagem por contexto e decisão de bloqueio.
+def _is_open(ctx: dict, now: float) -> bool:
+    until = ctx.get("blocked_until")
+    return until is not None and now < until
 
-    Instanciado por entrega no ponto de entrega (`call_agent`). O `clock` é
-    injetável para testes de janela (default: `time.time`).
+
+def _is_half_open(ctx: dict, now: float) -> bool:
+    until = ctx.get("blocked_until")
+    return until is not None and now >= until
+
+
+class CircuitBreaker:
+    """Núcleo do limitador: contagem por contexto e circuito da issue.
+
+    O `clock` é injetável para testes de janela (default: `time.time`). O
+    segundo argumento (`board`) é mantido por compatibilidade de assinatura e
+    não é mais usado: o circuito não aplica label nem publica comentário.
     """
 
-    def __init__(self, policy: CircuitBreakPolicy, board, clock=time.time):
+    def __init__(self, policy: CircuitBreakPolicy, board=None, clock=None):
         self._policy = policy
-        self._board = board
-        self._clock = clock
+        self._clock = clock or time.time
 
-    # ── Admissão (contagem + bloqueio) ────────────────────────────────────────
+    # ── Consulta (seleção de issues) ─────────────────────────────────────────
 
-    def admit(self, board_id: str, col_id: str, issue_id,
-              need_human_present: bool = False) -> AdmissionDecision:
+    def is_open(self, board_id: str, col_id: str, issue_id) -> bool:
+        """True se o circuito da issue está aberto (prazo ainda correndo).
+
+        Leitura sem efeito colateral, usada pela seleção de issues para pular a
+        issue bloqueada. Estado ilegível devolve False: a admissão, que é
+        fail-closed, decide na entrega.
+        """
+        if not self._policy.active:
+            return False
+        try:
+            data = load_state()
+        except CircuitBreakStateError:
+            return False
+        ctx = data["active_contexts"].get(_context_key(board_id, issue_id))
+        if not ctx or ctx.get("column") != col_id:
+            return False
+        return _is_open(ctx, self._clock())
+
+    # ── Admissão (contagem + abertura) ───────────────────────────────────────
+
+    def admit(self, board_id: str, col_id: str, issue_id) -> AdmissionDecision:
         """Avalia a admissão de uma entrega ao agente.
 
-        `need_human_present` informa se a issue ainda carrega a label
-        `need_human` no board/body no momento da avaliação. É o sinal de retomada
-        humana: um `trip` persistido com a label JÁ removida significa que o
-        operador liberou a issue — o `trip` é descartado e uma franquia completa
-        é concedida (sem resíduo da janela anterior). Em produção, `keep_task`
-        pula issues com `need_human` (via `_is_blocked`), então a admissão de uma
-        issue com `trip` só é alcançada quando a label já foi removida — a
-        retomada. A reconciliação de um `trip` ainda sinalizado (label presente)
-        é usada na recuperação após queda/reinício.
-
-        Fluxo:
-        1. Carrega o estado (fail-closed em corrupção/ilegibilidade).
-        2. `trip` presente:
-           - label ainda presente → recuperação: retoma a sinalização faltante e
-             mantém a execução NEGADA;
-           - label ausente → retomada humana: descarta o `trip`, zera o contexto
-             e concede franquia completa (segue para a decisão normal abaixo).
+        1. Circuito aberto: nega, sem contar.
+        2. Circuito meio aberto: admite como execução de teste (o resultado,
+           informado por `record_result`, fecha ou reabre o circuito).
         3. Sem política: registra a ocorrência (contagem interna) e admite.
-        4. Com política: decide pelo número de ocorrências dentro da janela.
-           - abaixo do limite: registra a ocorrência e admite;
-           - no limite: aciona o bloqueio (persiste evento + esvazia ocorrências
-             → aplica need_human → publica comentário idempotente) e NEGA.
+        4. Com política: abaixo do limite conta e admite; no limite abre o
+           circuito por `block_duration` e NEGA (a excedente não conta).
 
         Levanta `CircuitBreakStateError` em falha de integridade/persistência —
         o chamador trata como fail-closed (não despacha).
@@ -325,21 +350,13 @@ class CircuitBreaker:
         data = load_state()
         ctx = _get_or_reset_context(data, board_id, col_id, issue_id)
 
-        # ── Bloqueio pendente (trip) ──────────────────────────────────────────
-        if ctx.get("trip") is not None:
-            if need_human_present:
-                # Label ainda presente → recuperação: retoma a sinalização
-                # faltante e mantém a execução negada.
-                trip = ctx["trip"]
-                if trip.get("step") != STEP_SIGNALED:
-                    self._reconcile_trip(data, board_id, issue_id, ctx)
-                return AdmissionDecision(admitted=False, blocked=True,
-                                         event_id=ctx["trip"].get("event_id"))
-            # Label ausente → retomada humana: descarta o trip e zera o contexto
-            # (franquia completa, sem resíduo). Segue para a decisão normal.
-            ctx["trip"] = None
-            ctx["occurrences"] = []
-            save_state(data)
+        if self._policy.active and _is_open(ctx, now):
+            return AdmissionDecision(admitted=False, blocked=True)
+        if self._policy.active and _is_half_open(ctx, now):
+            return AdmissionDecision(admitted=True, half_open=True)
+        if not self._policy.active and ctx.get("blocked_until") is not None:
+            # Política desligada: um circuito que ficou de antes não segura a issue.
+            ctx["blocked_until"] = None
 
         if not self._policy.active:
             # Sem política: contagem interna continua, nunca bloqueia. Como não
@@ -365,182 +382,96 @@ class CircuitBreaker:
         # Política ativa: decide ANTES de registrar a ocorrência excedente.
         within = _count_within_window(ctx["occurrences"], now, self._policy.window)
         if within >= self._policy.executions:
-            # Teto atingido → bloqueia (não conta a excedente).
-            event_id = self._trip(data, board_id, col_id, issue_id, ctx)
+            event_id = self._open(data, board_id, col_id, issue_id, ctx, now,
+                                  STEP_OPENED, contagem=within)
             return AdmissionDecision(admitted=False, blocked=True, event_id=event_id)
 
-        # Abaixo do limite: conta a entrega e admite.
         ctx["occurrences"].append(int(now))
         save_state(data)
         return AdmissionDecision(admitted=True)
 
-    # ── Máquina de estados do bloqueio (trip) ─────────────────────────────────
+    # ── Resultado da execução (fecha ou reabre o meio aberto) ────────────────
 
-    def _trip(self, data: dict, board_id: str, col_id: str, issue_id, ctx: dict) -> str:
-        """Aciona o bloqueio seguindo a ordem obrigatória do contrato.
+    def record_result(self, board_id: str, col_id: str, issue_id, success: bool) -> None:
+        """Informa o resultado da entrega. Só tem efeito no circuito meio aberto:
+        sucesso fecha e zera a contagem; falha reabre e o prazo recomeça.
 
-        (1) persistir evento + esvaziar ocorrências ANTES de qualquer chamada
-        externa; (2) aplicar need_human; (3) publicar comentário idempotente;
-        (4) reconciliar/avançar o progresso. Qualquer falha externa é capturada
-        por issue (não trava o loop global) — o progresso parcial fica no `trip`
-        para retomada no ciclo seguinte.
+        Levanta `CircuitBreakStateError` em falha de integridade/persistência.
         """
+        if not self._policy.active:
+            return
+        now = self._clock()
+        data = load_state()
+        ctx = data["active_contexts"].get(_context_key(board_id, issue_id))
+        if not ctx or ctx.get("column") != col_id or not _is_half_open(ctx, now):
+            return
+        if success:
+            ctx["blocked_until"] = None
+            ctx["occurrences"] = []
+            save_state(data)
+            log.info(
+                "CircuitBreak",
+                f"[{board_id}] #{issue_id} circuito fechado em '{col_id}' - "
+                f"execução de teste com sucesso, contagem zerada",
+                event="agent_circuit_break_closed", board_id=board_id,
+                issue_id=str(issue_id), col_id=col_id,
+            )
+            _emit_step(board_id, col_id, issue_id, self._policy, STEP_CLOSED, None)
+            return
+        self._open(data, board_id, col_id, issue_id, ctx, now, STEP_REOPENED)
+
+    def register_unavailable(self, board_id: str, col_id: str, issue_id) -> AdmissionDecision:
+        """Conta uma entrega sem agente disponível (AGENTE INDISPONÍVEL).
+
+        Pesa como uma entrega comum: fechado, conta (e abre o circuito no
+        limite); meio aberto, é a execução de teste e falhou (reabre); aberto,
+        nada muda. Sem política não há circuito a somar: nada é gravado (evita
+        crescer o estado a cada ciclo enquanto o agente segue indisponível).
+        """
+        if not self._policy.active:
+            return AdmissionDecision(admitted=True)
+        decision = self.admit(board_id, col_id, issue_id)
+        if decision.admitted and decision.half_open:
+            self.record_result(board_id, col_id, issue_id, success=False)
+            return AdmissionDecision(admitted=False, blocked=True)
+        return decision
+
+    # ── Abertura ─────────────────────────────────────────────────────────────
+
+    def _open(self, data: dict, board_id: str, col_id: str, issue_id, ctx: dict,
+              now: float, step: str, contagem: int | None = None) -> str:
+        duration = self._policy.duration
         event_id = uuid.uuid4().hex[:12]
-        ctx["trip"] = {
-            "event_id": event_id,
-            "executions": self._policy.executions,
-            "window": self._policy.window,
-            "column": col_id,
-            "step": STEP_PERSISTED,
-        }
-        # (1) Esvaziar as ocorrências ANTES de qualquer chamada externa (RN-06).
+        ctx["blocked_until"] = now + duration
         ctx["occurrences"] = []
         save_state(data)
-        _emit_step(board_id, issue_id, ctx["trip"])
-
+        motivo = (
+            f"limite {self._policy.executions} execução(ões) em "
+            f"{self._policy.window}s atingido" if step == STEP_OPENED
+            else "execução de teste falhou"
+        )
         log.warning(
             "CircuitBreak",
-            f"[{board_id}] #{issue_id} bloqueada em '{col_id}' — limite "
-            f"{self._policy.executions} execução(ões) em {self._policy.window}s atingido",
-            event="agent_circuit_break_trip", board_id=board_id, issue_id=str(issue_id),
-            col_id=col_id, executions=self._policy.executions,
-            window=self._policy.window, event_id=event_id,
+            f"[{board_id}] #{issue_id} circuito {step} em '{col_id}' por "
+            f"{duration}s - {motivo}",
+            event=("agent_circuit_break_trip" if step == STEP_OPENED
+                   else "agent_circuit_break_reopened"),
+            board_id=board_id, issue_id=str(issue_id), col_id=col_id,
+            executions=self._policy.executions, window=self._policy.window,
+            block_duration=duration, event_id=event_id,
         )
-
-        # (2)+(3) Sinalização (aplicar label + comentário idempotente).
-        self._reconcile_trip(data, board_id, issue_id, ctx)
+        _emit_step(board_id, col_id, issue_id, self._policy, step, contagem)
         return event_id
 
-    def _reconcile_trip(self, data: dict, board_id: str, issue_id, ctx: dict) -> None:
-        """Retoma a sinalização pendente a partir do progresso atual do `trip`.
 
-        Idempotente: aplica apenas os passos faltantes. Falha externa é capturada
-        por issue (registra pendência acionável, não propaga) — o progresso fica
-        persistido para o ciclo seguinte.
-        """
-        trip = ctx["trip"]
-        event_id = trip["event_id"]
-        try:
-            # (2) Aplicar need_human (idempotente no board).
-            if trip["step"] == STEP_PERSISTED:
-                self._board.add_label(board_id, issue_id, NEED_HUMAN_LABEL)
-                trip["step"] = STEP_LABELED
-                save_state(data)
-                _emit_step(board_id, issue_id, trip)
-
-            # (3) Publicar comentário só se o marcador do evento ainda não existe.
-            if trip["step"] == STEP_LABELED:
-                if not self._comment_exists(board_id, issue_id, event_id):
-                    self._board.add_comment(
-                        board_id, issue_id,
-                        self._build_comment(board_id, issue_id, trip),
-                    )
-                trip["step"] = STEP_SIGNALED
-                save_state(data)
-                _emit_step(board_id, issue_id, trip)
-        except Exception as exc:  # falha externa por issue — não trava o loop
-            log.error(
-                "CircuitBreak",
-                f"[{board_id}] #{issue_id} sinalização de bloqueio pendente "
-                f"(evento {event_id}) — será retomada: {exc.__class__.__name__}",
-                event="agent_circuit_break_signal_pending",
-                board_id=board_id, issue_id=str(issue_id), event_id=event_id,
-                step=trip.get("step"),
-            )
-
-    def _comment_exists(self, board_id: str, issue_id, event_id: str) -> bool:
-        """True se já existe comentário com o marcador do evento (idempotência)."""
-        marker = f"{COMMENT_MARKER_PREFIX}{event_id}"
-        for c in self._board.list_comments(board_id, issue_id) or []:
-            if marker in (c.get("body") or ""):
-                return True
-        return False
-
-    def _build_comment(self, board_id: str, issue_id, trip: dict) -> str:
-        """Monta o comentário de bloqueio (motivo, issue, board, coluna, N, T) +
-        marcador oculto do evento. Legível e autossuficiente para o operador —
-        sem exigir leitura de estado interno. Nunca inclui conteúdo sensível.
-        """
-        n = trip["executions"]
-        t = trip["window"]
-        col = trip["column"]
-        return (
-            f"🚦 **Execução bloqueada pelo limitador de reexecuções (circuit break).**\n\n"
-            f"Esta issue atingiu o limite de execuções permitidas no contexto "
-            f"atual e foi marcada com `need_human`.\n\n"
-            f"- **Motivo:** limite de reexecuções atingido no contexto "
-            f"`(board, coluna, issue)`.\n"
-            f"- **Issue:** #{issue_id}\n"
-            f"- **Board:** {board_id}\n"
-            f"- **Coluna:** {col}\n"
-            f"- **Limite (N):** {n} execução(ões)\n"
-            f"- **Janela (T):** {t}s ({_format_duration(t)})\n\n"
-            f"Para retomar: investigue/redirecione a issue e **remova a label "
-            f"`need_human`**. A remoção concede uma nova franquia completa de "
-            f"{n} execução(ões).\n\n"
-            f"<!-- {COMMENT_MARKER_PREFIX}{trip['event_id']} -->"
-        )
-
-
-def _emit_step(board_id: str, issue_id, trip: dict) -> None:
+def _emit_step(board_id: str, col_id: str, issue_id, policy: CircuitBreakPolicy,
+               step: str, contagem: int | None) -> None:
     telemetry.emit(telemetry.EV_CIRCUIT_BREAK, {
-        **telemetry.contexto(board=board_id, coluna=trip.get("column"), issue=issue_id),
-        "esteira.circuit_break.contagem": trip.get("executions"),
-        "esteira.circuit_break.limite": trip.get("executions"),
-        "esteira.circuit_break.janela_s": trip.get("window"),
-        "esteira.circuit_break.passo": trip.get("step"),
+        **telemetry.contexto(board=board_id, coluna=col_id, issue=issue_id),
+        "esteira.circuit_break.contagem": contagem,
+        "esteira.circuit_break.limite": policy.executions,
+        "esteira.circuit_break.janela_s": policy.window,
+        "esteira.circuit_break.duracao_s": (policy.duration if step != STEP_CLOSED
+                                            else None),
+        "esteira.circuit_break.passo": step,
     })
-
-
-def _format_duration(seconds: int) -> str:
-    """Formata uma duração em segundos para leitura humana (não altera o valor
-    configurado — só a apresentação)."""
-    if seconds % 3600 == 0:
-        h = seconds // 3600
-        return f"{h}h"
-    if seconds % 60 == 0:
-        m = seconds // 60
-        return f"{m}min"
-    return f"{seconds}s"
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# Capacidade exigida do adaptador de board (gate de inicialização)
-# ══════════════════════════════════════════════════════════════════════════════
-
-def adapter_can_apply_label(adapter) -> bool:
-    """True se o adaptador de board sobrescreve a aplicação de label (não é o
-    default no-op inócuo de `BoardPort`).
-
-    Com a política ativa, aplicar `need_human` precisa ter efeito real; um
-    adaptador que herda o default no-op (`BoardPort.add_label`/`set_labels`)
-    deve provocar falha na inicialização, nunca aparentar que sinalizou.
-
-    A detecção compara os métodos `add_label` e `set_labels` da instância com os
-    de `BoardPort`: se AMBOS forem os defaults herdados, não há capacidade real.
-    """
-    from src.core.board import BoardPort
-
-    add_default = getattr(type(adapter), "add_label", None) is BoardPort.add_label
-    set_default = getattr(type(adapter), "set_labels", None) is BoardPort.set_labels
-    return not (add_default and set_default)
-
-
-def check_label_capability(config: dict, adapter) -> None:
-    """Gate de inicialização: com a política ativa, exige capacidade real de
-    aplicar label no adaptador. Caso contrário, levanta `CircuitBreakStateError`
-    citando a capacidade ausente — a esteira não deve iniciar.
-
-    Sem política ativa, é no-op (o mecanismo está desligado).
-    """
-    policy = resolve_policy(config)
-    if not policy.active:
-        return
-    if not adapter_can_apply_label(adapter):
-        raise CircuitBreakStateError(
-            "agent_circuit_break ativo exige capacidade real de aplicar label "
-            "no adaptador de board (need_human), mas o adaptador "
-            f"'{type(adapter).__name__}' não sobrescreve add_label/set_labels "
-            "(usa o default no-op de BoardPort). A sinalização de bloqueio não "
-            "teria efeito. Corrija o adaptador ou desative a política."
-        )

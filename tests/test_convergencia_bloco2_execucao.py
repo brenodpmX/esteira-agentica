@@ -54,9 +54,8 @@ ISSUE_ID = "42"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Board fake espião com capacidade REAL de label (o limitador precisa aplicar
-# need_human no caminho de bloqueio). Mesmo contrato de `FakeBoard` em
-# tests/test_agent_circuit_break.py, para o `trip` do #306 ter efeito real.
+# Board fake espião de labels: o limitador NÃO aplica need_human (#358), e os
+# testes usam o espião para provar que a label continua ausente.
 # ══════════════════════════════════════════════════════════════════════════════
 
 class FakeBoard:
@@ -185,7 +184,7 @@ def test_ct04a_dentro_do_limite_admite_e_grava_registro(tmp_path):
     state = acb.load_state()
     ctx = state["active_contexts"][f"{BOARD_ID}/{ISSUE_ID}"]
     assert len(ctx["occurrences"]) == 1, "a admissão conta exatamente uma entrega"
-    assert ctx["trip"] is None, "sem bloqueio dentro do limite"
+    assert ctx["blocked_until"] is None, "sem bloqueio dentro do limite"
 
     # (#307) exatamente um registro de execução foi gravado, coerente.
     registros = er.records_for_issue(ISSUE_ID)
@@ -225,10 +224,13 @@ def test_ct04b_limite_bloqueia_e_nao_grava_registro_excedente(tmp_path):
     ret, spy = _run_call_agent(pipe, config, task,
                                ExecutionResult(classe=execution.SUCEDIDO))
 
-    # (#306) dispatch NÃO ocorre; issue marcada need_human (bloqueio real).
+    # (#306/#358) dispatch NÃO ocorre; o circuito da issue abre por um prazo,
+    # sem need_human.
     assert ret is None
     assert not spy.called, "a tentativa excedente não pode despachar o agente"
-    assert pipe.board.has_need_human(BOARD_ID, ISSUE_ID)
+    ctx = acb.load_state()["active_contexts"][f"{BOARD_ID}/{ISSUE_ID}"]
+    assert ctx["blocked_until"] is not None
+    assert not pipe.board.has_need_human(BOARD_ID, ISSUE_ID)
 
     # (#307) NENHUM registro novo para a tentativa bloqueada — nada "vaza".
     assert len(er.records_for_issue(ISSUE_ID)) == 3, \
@@ -293,7 +295,7 @@ def test_ct04d_classificacao_fiel_com_limitador_ativo_dentro_do_limite(tmp_path)
         state = acb.load_state()
         ctx = state["active_contexts"][f"{BOARD_ID}/{ISSUE_ID}"]
         assert len(ctx["occurrences"]) == i
-        assert ctx["trip"] is None
+        assert ctx["blocked_until"] is None
 
     # (#307) cada registro reflete fielmente a classificação do seu desfecho —
     # a presença do limitador ativo não altera nem atrasa a classificação.

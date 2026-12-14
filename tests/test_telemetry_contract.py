@@ -251,24 +251,36 @@ def test_ct_evt_01_admissao_negada(isolamento, tmp_path, request, motivo, provoc
 
 
 def test_ct_evt_02_circuit_break_passos(isolamento, request):
+    """#358: o circuito da issue abre por um prazo, fica meio aberto e a
+    execução de teste reabre (falha) ou fecha (sucesso)."""
     from src.core.agent_circuit_break import CircuitBreaker, CircuitBreakPolicy
 
     coletor = _instalar(request)
-    board = MagicMock()
-    board.list_comments.return_value = []
-    breaker = CircuitBreaker(CircuitBreakPolicy(active=True, executions=2, window=600), board)
+    agora = [1000.0]
+    breaker = CircuitBreaker(
+        CircuitBreakPolicy(active=True, executions=2, window=600, block_duration=300),
+        clock=lambda: agora[0])
     for _ in range(3):
-        breaker.admit(BOARD_ID, COL_ID, "42", need_human_present=False)
+        breaker.admit(BOARD_ID, COL_ID, "42")
+    agora[0] += 300
+    assert breaker.admit(BOARD_ID, COL_ID, "42").half_open
+    breaker.record_result(BOARD_ID, COL_ID, "42", success=False)
+    agora[0] += 300
+    assert breaker.admit(BOARD_ID, COL_ID, "42").half_open
+    breaker.record_result(BOARD_ID, COL_ID, "42", success=True)
 
     eventos = coletor.eventos(telemetry.EV_CIRCUIT_BREAK)
     assert [e["esteira.circuit_break.passo"] for e in eventos] == [
-        "persisted", "labeled", "signaled"]
+        "aberto", "reaberto", "fechado"]
+    assert eventos[0]["esteira.circuit_break.contagem"] == 2
     for ev in eventos:
-        assert ev["esteira.circuit_break.contagem"] == 2
         assert ev["esteira.circuit_break.limite"] == 2
         assert ev["esteira.circuit_break.janela_s"] == 600
         assert ev["esteira.coluna"] == COL_ID
         assert ev["esteira.issue"] == "42"
+    assert eventos[0]["esteira.circuit_break.duracao_s"] == 300
+    assert eventos[1]["esteira.circuit_break.duracao_s"] == 300
+    assert "esteira.circuit_break.duracao_s" not in eventos[2]
 
 
 CONSUMO_ATTRS = ("esteira.ia.plataforma", "esteira.consumo.periodo", "esteira.consumo.tipo",
@@ -618,7 +630,6 @@ def test_ct_evt_12_ciclo_no_loop_real(isolamento, request):
          patch.object(m, "setup_telemetry"), \
          patch.object(m, "InstanceLock"), patch.object(m, "startup"), \
          patch.dict(m.ADAPTERS, {"github": MagicMock()}), patch.object(m, "Board"), \
-         patch("src.core.agent_circuit_break.check_label_capability"), \
          patch.object(m, "board_startup_sync"), \
          patch.object(m, "detect_local_all", return_value=False), \
          patch.object(m, "sync_remote_board", return_value=False), \

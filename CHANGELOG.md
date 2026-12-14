@@ -2,6 +2,49 @@
 
 Todas as mudanças relevantes deste projeto serão registradas neste arquivo.
 
+## [1.32.0] - 2026-12-14
+
+### Adicionado
+
+- **Agente reserva (`agents.<plataforma>.<agente>.fallback`)**: quando o
+  agente não está disponível (modelo ou plataforma com circuito aberto, ou
+  limite de consumo atingido), o primeiro disponível da corrente de reservas
+  executa no lugar dele, com nome, persona, modelo e plataforma próprios. A
+  corrente não tem limite de níveis e é recusada no startup se formar ciclo.
+  Quando a ferramenta do agente não inicia nem depois das novas tentativas, o
+  reserva assume na mesma entrega. Sem ninguém disponível, a entrega registra
+  AGENTE INDISPONÍVEL e conta no circuito da issue.
+- **Circuit breaker de modelo e de plataforma
+  (`agents.<plataforma>.circuit_breaker`)**: `model.max_failures` falhas em
+  `model.window` segundos abrem o circuito do modelo por
+  `model.block_duration`; `platform.max_blocked_models` modelos abertos ao
+  mesmo tempo abrem a plataforma por `platform.block_duration`. Todo resultado
+  que não é sucesso pesa igual. Vencido o prazo, o circuito fica meio aberto e a
+  primeira execução fecha (sucesso, contagem zerada) ou reabre (falha, prazo
+  recomeça).
+- **Telemetria**: evento `esteira.agente.circuito_ia`; atributo
+  `esteira.agente.titular` na execução e no despacho feitos por um reserva;
+  motivo `agente_indisponivel` em `esteira.agente.admissao_negada`;
+  incidentes `ia_circuito_estado_reiniciado` e `ia_circuito_persistencia_falha`;
+  `esteira.config.ia.plataformas_com_circuit_breaker` e
+  `esteira.config.agentes.com_reserva` em `esteira.pipe.config`.
+
+### Alterado
+
+- **Circuito da issue (`agent_circuit_break`) sem intervenção humana**: ao
+  atingir o limite, a issue fica fora da seleção por
+  `agent_circuit_break.block_duration` (chave nova; ausente, vale `window`) em
+  vez de receber `need_human` e comentário. Vencido o prazo, o circuito fica
+  meio aberto, como os de modelo e plataforma. A checagem de capacidade de label
+  no startup saiu. Bloqueios gravados no formato anterior são descartados;
+  issues que já têm `need_human` continuam com a label.
+  `esteira.circuit_break.passo` passa a valer `aberto`, `reaberto` ou `fechado`.
+- **Ids de agente únicos em toda a configuração**, mesmo entre plataformas
+  (antes, um id repetido era resolvido em silêncio para a primeira plataforma).
+- **Sessão por plataforma**: o índice de sessões passa a usar plataforma,
+  issue e coluna. Um reserva da mesma plataforma retoma a sessão; um de outra
+  plataforma começa do zero. Chaves antigas continuam valendo para o kiro-cli.
+
 ## [1.31.0] - 2026-12-11
 
 ### Adicionado

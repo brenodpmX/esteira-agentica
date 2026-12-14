@@ -284,7 +284,7 @@ exemplo: 2
 
 ```text
 chave: agent_circuit_break.executions
-descricao: Máximo de execuções do agente para a mesma issue na mesma coluna dentro da janela. A execução excedente não começa: a issue recebe need_human e um comentário explicando o bloqueio.
+descricao: Máximo de execuções do agente para a mesma issue na mesma coluna dentro da janela. Uma entrega sem agente disponível (AGENTE INDISPONÍVEL) também conta. A execução excedente não começa e o circuito da issue abre por block_duration, sem need_human e sem comentário. Vencido o prazo, o circuito fica meio aberto: a primeira execução fecha (sucesso, contagem zerada) ou reabre (falha, prazo recomeça).
 tipo: inteiro
 obrigatoriedade: opcional
 default: sem default
@@ -304,6 +304,19 @@ default: sem default
 valores_aceitos: inteiro >= 1; obrigatória quando o bloco agent_circuit_break existe
 efeito_ausencia: sem o bloco, nenhuma execução é bloqueada por repetição
 exemplo: 3600
+```
+
+### `agent_circuit_break.block_duration`
+
+```text
+chave: agent_circuit_break.block_duration
+descricao: Tempo, em segundos, que o circuito da issue fica aberto. Enquanto o prazo corre, a issue fica fora da seleção e as outras seguem.
+tipo: inteiro
+obrigatoriedade: opcional
+default: o valor de agent_circuit_break.window
+valores_aceitos: inteiro >= 1
+efeito_ausencia: o circuito fica aberto pelo mesmo tempo da janela
+exemplo: 1800
 ```
 
 ## Segurança
@@ -663,7 +676,7 @@ exemplo: main
 
 ```text
 chave: agents.<platform_id>.<agent_id>.name
-descricao: Nome de apresentação do agente, usado no prompt e nas assinaturas. Cada agente exige o contexto contexts/<platform_id>/<agent_id>.md preenchido.
+descricao: Nome de apresentação do agente, usado no prompt e nas assinaturas. Cada agente exige o contexto contexts/<platform_id>/<agent_id>.md preenchido. O <agent_id> precisa ser único em toda a configuração, mesmo entre plataformas; um sufixo ajuda na leitura (ex.: dev-kiro, dev-outra), mas a esteira não valida padrão de nome.
 tipo: string
 obrigatoriedade: obrigatória
 default: sem default
@@ -683,6 +696,19 @@ default: sem default
 valores_aceitos: identificador aceito pela plataforma (ex.: claude-sonnet-5, claude-haiku-4.5, auto)
 efeito_ausencia: a plataforma usa o próprio modelo padrão
 exemplo: claude-sonnet-5
+```
+
+### `agents.<platform_id>.<agent_id>.fallback`
+
+```text
+chave: agents.<platform_id>.<agent_id>.fallback
+descricao: Agente reserva, usado quando este não está disponível: modelo ou plataforma com o circuito aberto, ou limite de consumo da plataforma atingido. O reserva pode ter o próprio reserva, sem limite de níveis, e pode ficar na mesma plataforma ou em outra. Ele roda com o nome, a persona, o modelo e a plataforma dele. Quando a ferramenta do agente não inicia nem depois das novas tentativas, o reserva assume na mesma entrega. Se ninguém da corrente está disponível, a entrega registra AGENTE INDISPONÍVEL e conta no agent_circuit_break da issue.
+tipo: string
+obrigatoriedade: opcional
+default: sem default
+valores_aceitos: id de outro agente declarado em agents; não pode apontar para o próprio agente nem formar ciclo
+efeito_ausencia: sem reserva: com o agente indisponível, a entrega registra AGENTE INDISPONÍVEL
+exemplo: dev-haiku
 ```
 
 ### `agents.<platform_id>.limits.timezone`
@@ -761,6 +787,71 @@ default: sem default
 valores_aceitos: 1 a 28, ou o texto last para o último dia do mês; obrigatória quando monthly existe
 efeito_ausencia: sem limite mensal
 exemplo: 1
+```
+
+### `agents.<platform_id>.circuit_breaker.model.max_failures`
+
+```text
+chave: agents.<platform_id>.circuit_breaker.model.max_failures
+descricao: Falhas de um modelo da plataforma, dentro da janela, que abrem o circuito dele. Toda execução que não termina em sucesso conta uma falha, com o mesmo peso (falha, timeout, resultado ambíguo, ferramenta que não iniciou). Um sucesso não apaga as falhas que ainda estão na janela. Com o circuito aberto, quem usa o modelo passa para o reserva. Vencido o prazo, o circuito fica meio aberto: a primeira execução fecha (sucesso, contagem zerada) ou reabre (falha, prazo recomeça). O circuito é por plataforma e modelo: agentes com o mesmo modelo na mesma plataforma caem juntos.
+tipo: inteiro
+obrigatoriedade: opcional
+default: 3 (quando o bloco circuit_breaker existe)
+valores_aceitos: inteiro >= 1
+efeito_ausencia: sem o bloco circuit_breaker, os modelos da plataforma nunca abrem circuito
+exemplo: 3
+```
+
+### `agents.<platform_id>.circuit_breaker.model.window`
+
+```text
+chave: agents.<platform_id>.circuit_breaker.model.window
+descricao: Janela, em segundos, em que as falhas do modelo são contadas.
+tipo: inteiro
+obrigatoriedade: opcional
+default: 600 (quando o bloco circuit_breaker existe)
+valores_aceitos: inteiro >= 1
+efeito_ausencia: falhas contadas nos últimos 600 segundos
+exemplo: 600
+```
+
+### `agents.<platform_id>.circuit_breaker.model.block_duration`
+
+```text
+chave: agents.<platform_id>.circuit_breaker.model.block_duration
+descricao: Tempo, em segundos, que o circuito do modelo fica aberto antes de ficar meio aberto.
+tipo: inteiro
+obrigatoriedade: opcional
+default: 900 (quando o bloco circuit_breaker existe)
+valores_aceitos: inteiro >= 1
+efeito_ausencia: o circuito do modelo fica aberto por 900 segundos
+exemplo: 900
+```
+
+### `agents.<platform_id>.circuit_breaker.platform.max_blocked_models`
+
+```text
+chave: agents.<platform_id>.circuit_breaker.platform.max_blocked_models
+descricao: Quantidade de modelos da plataforma com o circuito aberto ao mesmo tempo que abre o circuito da plataforma inteira. Com a plataforma aberta, todos os agentes dela passam para os reservas. Vencido o prazo, fica meio aberta: a primeira execução em qualquer modelo dela fecha ou reabre o circuito.
+tipo: inteiro
+obrigatoriedade: opcional
+default: 2 (quando o bloco platform existe)
+valores_aceitos: inteiro >= 1
+efeito_ausencia: sem o bloco platform, a plataforma nunca abre circuito por causa dos modelos
+exemplo: 2
+```
+
+### `agents.<platform_id>.circuit_breaker.platform.block_duration`
+
+```text
+chave: agents.<platform_id>.circuit_breaker.platform.block_duration
+descricao: Tempo, em segundos, que o circuito da plataforma fica aberto antes de ficar meio aberto.
+tipo: inteiro
+obrigatoriedade: opcional
+default: 1800 (quando o bloco platform existe)
+valores_aceitos: inteiro >= 1
+efeito_ausencia: o circuito da plataforma fica aberto por 1800 segundos
+exemplo: 1800
 ```
 
 ## Boards

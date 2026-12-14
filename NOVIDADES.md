@@ -4,6 +4,13 @@ O que muda em cada versão da Esteira Agêntica, em poucas linhas. O campo
 `acao` diz o que você precisa fazer ao atualizar; `nenhuma` quer dizer que
 basta atualizar. A versão mais recente fica no topo.
 
+## 1.32.0
+
+versao: 1.32.0
+data: 2026-12-14
+destaques: Cada agente pode ter um reserva, que assume quando ele não está disponível, e o reserva pode ter o próprio reserva, na mesma plataforma ou em outra. Um modelo que falha demais fica fora por um tempo, e a plataforma sai inteira quando vários modelos dela caem; depois do prazo, uma execução de teste decide a volta. A issue que bate o limite de execuções agora espera um prazo e volta sozinha, sem pedir ajuda humana.
+acao: os nomes dos agentes precisam ser únicos em toda a configuração, mesmo entre plataformas; a esteira avisa no arranque. Issues já marcadas com need_human pelo limite de execuções continuam assim até alguém tirar a marca.
+
 ## 1.31.0
 
 versao: 1.31.0

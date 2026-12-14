@@ -38,6 +38,7 @@ PROTECTED_PATHS: list[str] = [
     ".pipe/participationPending.json",
     ".pipe/syncCircuitBreaker.json",
     ".pipe/consumptionLimit.json",
+    ".pipe/aiCircuitBreaker.json",
 ]
 
 
@@ -181,6 +182,7 @@ class AgentParams:
     participation_intent: str = None  # intenção de participação (#310 / RF-15)
     origin_board: str = None          # quadro de origem da issue (#310 / RF-15)
     timeout_seg: int = 3600
+    titular_id: str = None  # titular substituído quando quem executa é o reserva (#358)
 
 
 class AgentPort(ABC):
@@ -206,7 +208,9 @@ def build_prompt(config: dict, task: dict) -> str:
     col = task["column"]
     col_id = task["col_id"]
     issue = task["issue"]
-    agent_id = resolve_agent_id(col, issue)
+    # Agente efetivo: o reserva escolhido (#358) quando o titular está
+    # indisponível; senão, o agente da coluna (default ou agent-hub).
+    agent_id = task.get("agent_id") or resolve_agent_id(col, issue)
     gitevents = col.get("gitevents")  # create|use|merge|create-merge|no-branch
 
     # Resolver nome humanizado do agente a partir da config

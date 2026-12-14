@@ -17,6 +17,30 @@ A versão é exibida no log ao iniciar a esteira.
 
 ## Changelog
 
+### Agente reserva, circuitos de IA e extensão da telemetria (v1.32.0 — #358)
+
+- Bump: `1.31.0` → `1.32.0` (MINOR — chaves novas opcionais; a mudança de
+  comportamento do `agent_circuit_break` não exige alteração do `pipe.yml`).
+- `src/core/config.py`: `iter_agents` (pula `limits` e `circuit_breaker`),
+  `fallback_of`, ids únicos entre plataformas e corrente de reservas sem ciclo.
+- `src/core/ai_circuit_breaker.py`: circuito por plataforma + modelo e da
+  plataforma, com meio aberto; estado em `.pipe/aiCircuitBreaker.json`
+  (protegido), falha aberta.
+- `src/core/agent_circuit_break.py`: o circuito da issue abre por
+  `block_duration` e tem meio aberto; sem `need_human`, sem comentário, sem gate
+  de label. `register_unavailable` conta o AGENTE INDISPONÍVEL; `is_open` é a
+  consulta da seleção (sem need_human, é ela que segura a issue).
+- `src/__main__.py`: `_select_agent` percorre titular → reservas; a seleção de
+  issues e o `call_agent` usam a mesma escolha; `_execute_once` é uma execução
+  (despacho, registro, consumo e circuito de IA); `FALHA_PERSISTENTE` (ferramenta
+  que não iniciou) passa ao próximo da corrente na mesma entrega.
+- Decisões (Breno): todo erro pesa igual; o circuito do modelo é por plataforma
+  + modelo; a sessão é por plataforma; todos os circuitos têm meio aberto; o
+  circuito da issue não pede intervenção humana.
+- Critério de implementação: o "deu certo" do meio aberto é o resultado técnico
+  `sucedido` da execução, nos três circuitos (a issue não precisa avançar de
+  coluna para fechar o circuito).
+
 ### Telemetria pelo `pipe.yml` e extensão do contrato v1 (v1.31.0)
 
 - Bump: `1.30.0` → `1.31.0` (MINOR — chave nova opcional e sinais novos,

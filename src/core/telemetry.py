@@ -44,6 +44,7 @@ EV_PARTICIPACAO = "esteira.participacao.evento"
 EV_REGISTRO_EXPURGO = "esteira.registro.expurgo"
 EV_PIPE_CONFIG = "esteira.pipe.config"
 EV_PIPE_PREFLIGHT = "esteira.pipe.preflight"
+EV_CIRCUITO_IA = "esteira.agente.circuito_ia"
 
 EVENTOS_V1 = (
     EV_EXECUCAO, EV_ADMISSAO_NEGADA, EV_CIRCUIT_BREAK, EV_CONSUMO_LIMITE,
@@ -55,6 +56,7 @@ EVENTOS_V1 = (
 EVENTOS_EXTENSAO = (
     EV_DESPACHO, EV_RETRY, EV_SYNC_BLOQUEIO, EV_SYNC_ARQUIVO, EV_SYNC_RETIRADA_COLUNA,
     EV_PARTICIPACAO, EV_REGISTRO_EXPURGO, EV_PIPE_CONFIG, EV_PIPE_PREFLIGHT,
+    EV_CIRCUITO_IA,
 )
 
 EVENTOS = EVENTOS_V1 + EVENTOS_EXTENSAO
@@ -69,6 +71,7 @@ INCIDENTES_EXTENSAO = (
     "consumo_estado_recuperado", "consumo_persistencia_falha", "consumo_fuso_invalido",
     "consumo_config_invalida", "circuit_break_admissao_erro",
     "circuit_break_contagem_nao_gravada", "sync_breaker_estado_reiniciado",
+    "ia_circuito_estado_reiniciado", "ia_circuito_persistencia_falha",
 )
 
 INCIDENTES = INCIDENTES_V1 + INCIDENTES_EXTENSAO

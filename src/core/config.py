@@ -71,21 +71,105 @@ def _validate_git(git: dict):
 
 CONTEXTS_DIR = Path("contexts")
 
+# Chaves de plataforma que NÃO são agentes: convivem com os agentes dentro de
+# `agents.<plataforma>` (limitador de consumo #311 e circuit breaker de
+# modelo/plataforma). Toda iteração de agentes deve pulá-las.
+PLATFORM_RESERVED_KEYS = frozenset({"limits", "circuit_breaker"})
+
+FALLBACK_KEY = "fallback"
+
+
+def iter_agents(config: dict):
+    """Itera `(platform_id, agent_id, agent_cfg)` de todos os agentes declarados,
+    pulando as chaves reservadas da plataforma (`limits`, `circuit_breaker`)."""
+    for platform_id, platform in ((config or {}).get("agents") or {}).items():
+        if not isinstance(platform, dict):
+            continue
+        for agent_id, agent_cfg in platform.items():
+            if agent_id in PLATFORM_RESERVED_KEYS:
+                continue
+            yield platform_id, agent_id, agent_cfg
+
+
+def fallback_of(config: dict, agent_id: str) -> str | None:
+    """Id do reserva declarado para o agente (`fallback`), ou None."""
+    for _platform_id, aid, agent_cfg in iter_agents(config):
+        if aid == agent_id:
+            value = agent_cfg.get(FALLBACK_KEY) if isinstance(agent_cfg, dict) else None
+            return value or None
+    return None
+
+
+def _validate_unique_agent_ids(agents: dict) -> None:
+    """Ids de agente são únicos na config inteira, mesmo entre plataformas.
+
+    O agente é referenciado só pelo id (colunas, agent-hub, fallback, escalação),
+    então um id repetido em duas plataformas seria ambíguo.
+    """
+    seen: dict[str, list[str]] = {}
+    for platform_id, agent_id, _cfg in iter_agents({"agents": agents}):
+        seen.setdefault(agent_id, []).append(platform_id)
+    repeated = {aid: plats for aid, plats in seen.items() if len(plats) > 1}
+    if repeated:
+        detail = "; ".join(
+            f"'{aid}' em " + ", ".join(f"agents.{p}" for p in plats)
+            for aid, plats in sorted(repeated.items())
+        )
+        raise ConfigError(
+            f"agents: id de agente repetido ({detail}). O id precisa ser único "
+            f"mesmo entre plataformas; um sufixo ajuda na leitura (ex.: dev-kiro, dev-outra)"
+        )
+
+
+def _validate_fallbacks(agents: dict) -> None:
+    """Valida `agents.<plataforma>.<agente>.fallback` (agente reserva).
+
+    - opcional; quando presente, string não-vazia com o id de um agente declarado;
+    - não pode apontar para o próprio agente;
+    - a corrente de reservas não tem limite de níveis, mas não pode formar ciclo.
+    """
+    cfg = {"agents": agents}
+    known = {aid for _p, aid, _c in iter_agents(cfg)}
+    chain_of: dict[str, str] = {}
+    for platform_id, agent_id, agent_cfg in iter_agents(cfg):
+        if not isinstance(agent_cfg, dict) or FALLBACK_KEY not in agent_cfg:
+            continue
+        path = f"agents.{platform_id}.{agent_id}.{FALLBACK_KEY}"
+        value = agent_cfg[FALLBACK_KEY]
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(
+                f"{path}: deve ser o id de um agente declarado em 'agents' "
+                f"(valor recebido: {value!r})"
+            )
+        if value == agent_id:
+            raise ConfigError(f"{path}: o agente não pode ser reserva de si mesmo")
+        if value not in known:
+            raise ConfigError(f"{path}: agente '{value}' não definido em 'agents'")
+        chain_of[agent_id] = value
+
+    for start in chain_of:
+        path = [start]
+        current = chain_of.get(start)
+        while current is not None:
+            if current in path:
+                cycle = " → ".join(path[path.index(current):] + [current])
+                raise ConfigError(
+                    f"agents: a corrente de reservas forma um ciclo ({cycle})"
+                )
+            path.append(current)
+            current = chain_of.get(current)
+
 
 def _validate_agents(agents: dict):
     missing = []
     empty = []
-    from src.core.consumption_limit import LIMITS_KEY
-    for platform_id, platform in agents.items():
-        for agent_id, agent_cfg in platform.items():
-            if agent_id == LIMITS_KEY:
-                continue
-            _require(agent_cfg, "name", f"agents.{platform_id}.{agent_id}")
-            ctx_file = CONTEXTS_DIR / platform_id / f"{agent_id}.md"
-            if not ctx_file.exists():
-                missing.append(str(ctx_file))
-            elif not ctx_file.read_text(encoding="utf-8").strip():
-                empty.append(str(ctx_file))
+    for platform_id, agent_id, agent_cfg in iter_agents({"agents": agents}):
+        _require(agent_cfg, "name", f"agents.{platform_id}.{agent_id}")
+        ctx_file = CONTEXTS_DIR / platform_id / f"{agent_id}.md"
+        if not ctx_file.exists():
+            missing.append(str(ctx_file))
+        elif not ctx_file.read_text(encoding="utf-8").strip():
+            empty.append(str(ctx_file))
     if missing or empty:
         parts = []
         if missing:
@@ -575,16 +659,15 @@ def check_config() -> dict:
     _validate_git(git)
     
     agents = _require(config, "agents", "pipe.yml")
-    from src.core.consumption_limit import LIMITS_KEY, validate_consumption_limits
+    from src.core.consumption_limit import validate_consumption_limits
     validate_consumption_limits(config)
+    from src.core.ai_circuit_breaker import validate_ai_circuit_breakers
+    validate_ai_circuit_breakers(config)
     _validate_agents(agents)
+    _validate_unique_agent_ids(agents)
+    _validate_fallbacks(agents)
 
-    known_agents = {
-        agent_id
-        for platform in agents.values()
-        for agent_id in platform
-        if agent_id != LIMITS_KEY
-    }
+    known_agents = {agent_id for _p, agent_id, _c in iter_agents(config)}
     escalation_agent = ((config.get("sync") or {}).get("circuit_breaker") or {}).get(
         "escalation_agent")
     if escalation_agent is not None and escalation_agent not in known_agents:

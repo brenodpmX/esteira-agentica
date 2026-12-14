@@ -266,7 +266,6 @@ def test_ciclo_traz_board_desfecho_e_fases(isolamento):
          patch.object(m, "setup_telemetry"), \
          patch.object(m, "InstanceLock"), patch.object(m, "startup"), \
          patch.dict(m.ADAPTERS, {"github": MagicMock()}), patch.object(m, "Board"), \
-         patch("src.core.agent_circuit_break.check_label_capability"), \
          patch.object(m, "board_startup_sync"), \
          patch.object(m, "detect_local_all", return_value=False), \
          patch.object(m, "sync_remote_board", return_value=False), \

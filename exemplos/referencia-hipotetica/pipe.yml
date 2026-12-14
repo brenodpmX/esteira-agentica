@@ -37,12 +37,23 @@ git:
 
 agents:
   kiro-cli:
+    # Opcional: circuito por modelo e por plataforma. Um modelo que falha demais
+    # fica fora por um tempo e quem usa ele passa para o reserva (fallback).
+    # circuit_breaker:
+    #   model:
+    #     max_failures: 3
+    #     window: 600
+    #     block_duration: 900
+    #   platform:
+    #     max_blocked_models: 2
+    #     block_duration: 1800
     planejador:
       name: Planejador Exemplo
       model: claude-sonnet-5
     desenvolvedor:
       name: Desenvolvedor Exemplo
       model: claude-sonnet-5
+      # fallback: desenvolvedor-reserva  # id único de outro agente declarado
     revisor:
       name: Revisor Exemplo
       model: claude-sonnet-5

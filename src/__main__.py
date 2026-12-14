@@ -1,6 +1,7 @@
 from src.core.log import log
 from src.core.config import (check_config as validate_config, ConfigError,
-                             SSH_KEY_ENV, CONTEXTS_DIR, resolve_agent_timeout)
+                             SSH_KEY_ENV, CONTEXTS_DIR, resolve_agent_timeout,
+                             iter_agents, fallback_of, PLATFORM_RESERVED_KEYS)
 from src.core.preflight import preflight
 from src.core.board import Board, PenaltyException, BoardAccessError
 from src.core.snapshot import Snapshot, SnapshotGuard, SnapshotIntegrityError
@@ -413,10 +414,7 @@ def _sync_fatal(esc, reason: str) -> NoReturn:
 
 def escalate_pending(config: dict, escalations: list) -> None:
     for esc in escalations or []:
-        configured = any(
-            esc.agent_id in platform_agents
-            for platform_agents in config.get("agents", {}).values()
-        )
+        configured = any(aid == esc.agent_id for _p, aid, _c in iter_agents(config))
         if not configured:
             _sync_fatal(esc, f"agente dedicado '{esc.agent_id}' não configurado em 'agents'")
 
@@ -584,11 +582,17 @@ def keep_task(board_id: str, config: dict) -> dict | object | None:
             _emit_admission_denied(config, board_id, col_id, issue,
                                    resolve_agent_id(col, issue), "cooldown")
             continue
-        if not _consumption_allows(config, board_cfg, board_id, col_id, issue,
-                                   resolve_agent_id(col, issue)):
+        if _issue_circuit_open(config, board_id, col_id, issue):
+            continue
+        titular = resolve_agent_id(col, issue)
+        agent_id, motivos = _select_agent(config, board_cfg, board_id, col_id, issue,
+                                          titular)
+        if agent_id is None:
+            _agent_unavailable(config, board_id, col_id, issue, titular, motivos)
             continue
 
-        log.info("KeepTask", f"[{board_id}] #{issue['id']} selecionada em '{col_id}'")
+        reserva = f" (reserva '{agent_id}' no lugar de '{titular}')" if agent_id != titular else ""
+        log.info("KeepTask", f"[{board_id}] #{issue['id']} selecionada em '{col_id}'{reserva}")
         if cooldown > 0:
             _mark_rerun(board_id, col_id, issue["id"])
         return {
@@ -597,6 +601,7 @@ def keep_task(board_id: str, config: dict) -> dict | object | None:
             "column": col,
             "col_id": col_id,
             "board": board_cfg,
+            "agent_id": agent_id,
         }
 
     return None
@@ -658,24 +663,19 @@ def _auto_advance(board_id: str, issue: dict, target_col: str, snap: Snapshot):
     log.info("KeepTask", f"[{board_id}] auto-advance #{issue['id']}: {old_col} → {target_col}")
 
 
-def call_agent(config: dict, task: dict | None, escalation_errors: str | None = None,
-               agent_id: str | None = None):
-    if not task:
-        return
+def _build_agent_params(config: dict, task: dict, agent_id: str, titular: str,
+                        escalation_errors: str | None = None) -> AgentParams:
+    """Monta os parâmetros de execução para o agente efetivo (titular ou reserva).
+
+    O reserva roda com tudo que é dele: nome no prompt e na assinatura, persona
+    (`contexts/<plataforma>/<agente>.md`), modelo e plataforma.
+    """
     board_id = task["board_id"]
     col_id = task["col_id"]
     col = task["column"]
     issue = task["issue"]
-
-    agent_id = agent_id or resolve_agent_id(col, issue)
     platform, agent_cfg = _resolve_platform(config, agent_id)
-
-    if not platform:
-        log.warning("Agent", f"Agente '{agent_id}' não encontrado na config")
-        return
-
-    # Resolução de model (definido na config do agente)
-    model = agent_cfg.get("model", "")
+    task = {**task, "agent_id": agent_id}
 
     board_cfg = task["board"]
     repo_id = resolve_repo_id(config, board_cfg)
@@ -703,11 +703,11 @@ def call_agent(config: dict, task: dict | None, escalation_errors: str | None = 
         first_line = body_path.read_text(encoding="utf-8").split("\n", 1)[0]
         title = first_line.lstrip("# ").strip()
 
-    params = AgentParams(
+    return AgentParams(
         platform=platform,
         agent_id=agent_id,
         agent_name=agent_cfg.get("name", agent_id),
-        model=model,
+        model=agent_cfg.get("model", ""),
         issue_id=issue["id"],
         board_id=board_id,
         col_id=col_id,
@@ -721,18 +721,15 @@ def call_agent(config: dict, task: dict | None, escalation_errors: str | None = 
         participation_intent=issue.get("participation_intent"),
         origin_board=board_id,
         timeout_seg=resolve_agent_timeout(config),
+        titular_id=titular if agent_id != titular else None,
     )
 
-    adapter = KiroCliAgent()
 
-    # P1.5 (F0.9): guarda de integridade do steering ANTES de despachar o agente.
-    # Se o steering foi corrompido/divergiu, reescreve com o conteúdo autoritativo.
-    if ensure_steering_integrity(config):
-        log.warning("Steering", "steering divergente detectado - reescrito antes "
-                    "de despachar o agente", event="steering_integrity_rewrite")
-        telemetry.incidente("steering_reescrito", board=board_id, issue=issue["id"])
-
-    record = compose_execution_record(adapter, prompt, continuation_prompt, col, issue)
+def _composition_check(config: dict, adapter, params, task: dict) -> dict | None:
+    """Medição da composição; None (fail-closed) sem as instruções obrigatórias."""
+    board_id, col_id, issue = task["board_id"], task["col_id"], task["issue"]
+    record = compose_execution_record(adapter, params.prompt, params.continuation_prompt,
+                                      task["column"], issue)
     log.trace(
         "Composicao",
         f"[{board_id}] #{issue['id']} medição da composição",
@@ -747,15 +744,68 @@ def call_agent(config: dict, task: dict | None, escalation_errors: str | None = 
             instrucoes_obrigatorias_carregadas=False,
             motivo=record.get("motivo", ""),
         )
-        _emit_admission_denied(config, board_id, col_id, issue, agent_id,
+        _emit_admission_denied(config, board_id, col_id, issue, params.agent_id,
                                "composicao_recusada")
         return None
+    return record
 
-    if not _consumption_allows(config, board_cfg, board_id, col_id, issue, agent_id):
+
+def _log_fallback(task: dict, titular: str, agent_id: str, motivos: list) -> None:
+    detalhe = "; ".join(f"{a}: {m}" for a, m in motivos) or "indisponível"
+    log.warning(
+        "Agent",
+        f"[{task['board_id']}] #{task['issue']['id']} titular '{titular}' "
+        f"indisponível ({detalhe}) - executando com o reserva '{agent_id}'",
+        event="agent_fallback", board_id=task["board_id"],
+        issue_id=str(task["issue"]["id"]), col_id=task["col_id"],
+        agente_titular=titular, agente_reserva=agent_id,
+    )
+
+
+def call_agent(config: dict, task: dict | None, escalation_errors: str | None = None,
+               agent_id: str | None = None):
+    if not task:
+        return
+    board_id = task["board_id"]
+    col_id = task["col_id"]
+    col = task["column"]
+    issue = task["issue"]
+    board_cfg = task["board"]
+
+    # Titular: agente explícito (escalação) ou o da coluna (default/agent-hub).
+    titular = agent_id or resolve_agent_id(col, issue)
+    platform, _agent_cfg = _resolve_platform(config, titular)
+    if not platform:
+        log.warning("Agent", f"Agente '{titular}' não encontrado na config")
+        return
+
+    # Agente efetivo (#358): primeiro disponível da corrente titular → reservas.
+    # A seleção de issues já escolheu; a escolha é refeita aqui, a partir do
+    # titular, porque o estado (limite de consumo, circuitos) pode ter mudado.
+    chosen, motivos = _select_agent(config, board_cfg, board_id, col_id, issue, titular)
+    if chosen is None:
+        _agent_unavailable(config, board_id, col_id, issue, titular, motivos)
+        return None
+    if chosen != titular:
+        _log_fallback(task, titular, chosen, motivos)
+
+    params = _build_agent_params(config, task, chosen, titular, escalation_errors)
+
+    adapter = KiroCliAgent()
+
+    # P1.5 (F0.9): guarda de integridade do steering ANTES de despachar o agente.
+    # Se o steering foi corrompido/divergiu, reescreve com o conteúdo autoritativo.
+    if ensure_steering_integrity(config):
+        log.warning("Steering", "steering divergente detectado - reescrito antes "
+                    "de despachar o agente", event="steering_integrity_rewrite")
+        telemetry.incidente("steering_reescrito", board=board_id, issue=issue["id"])
+
+    record = _composition_check(config, adapter, params, task)
+    if record is None:
         return None
 
     if not _admit_circuit_break(config, board_id, col_id, issue):
-        _emit_admission_denied(config, board_id, col_id, issue, agent_id, "circuit_break")
+        _emit_admission_denied(config, board_id, col_id, issue, chosen, "circuit_break")
         return None
 
     # ── Correlação de despacho (#310 / RF-15) ─────────────────────────────────
@@ -770,6 +820,36 @@ def call_agent(config: dict, task: dict | None, escalation_errors: str | None = 
         origin_board=board_id,
     )
 
+    from src.core import execution
+
+    tried: list[str] = []
+    while True:
+        result = _execute_once(config, adapter, params, task, record)
+        tried.append(params.agent_id)
+
+        # Ferramenta que não iniciou nem depois das novas tentativas: nada rodou,
+        # então o próximo disponível da corrente assume na mesma entrega (#358).
+        if result is None or result.classe != execution.FALHA_PERSISTENTE:
+            break
+        nxt, mais = _select_agent(config, board_cfg, board_id, col_id, issue, titular,
+                                  skip=tried)
+        if nxt is None:
+            break
+        _log_fallback(task, params.agent_id, nxt,
+                      [(params.agent_id, "a ferramenta não iniciou")] + mais)
+        params = _build_agent_params(config, task, nxt, titular, escalation_errors)
+        record = _composition_check(config, adapter, params, task)
+        if record is None:
+            break
+
+    _record_issue_result(config, board_id, col_id, issue,
+                         success=result is None or result.sucesso)
+    return result
+
+
+def _execute_once(config: dict, adapter, params, task: dict, record: dict):
+    """Uma execução do agente efetivo: despacho, registro, telemetria e contas."""
+    board_id, col_id, issue = task["board_id"], task["col_id"], task["issue"]
     base_attrs = _execution_base_attributes(params, issue, record)
     inicio = time.time()
     with telemetry.span(f"invoke_agent {params.agent_name}", base_attrs) as span:
@@ -796,7 +876,8 @@ def call_agent(config: dict, task: dict | None, escalation_errors: str | None = 
         )
         _emit_execution(span, base_attrs, params, issue, result, exec_record, avancou,
                         inicio, fim)
-    _record_consumption(config, board_cfg, params, result)
+    _record_consumption(config, task["board"], params, result)
+    _record_ai_result(config, params, result)
     return result
 
 
@@ -818,6 +899,7 @@ def _execution_base_attributes(params, issue: dict, composition_record: dict) ->
         "esteira.ia.plataforma": params.platform,
         "gen_ai.agent.id": params.agent_id,
         "gen_ai.agent.name": params.agent_name,
+        "esteira.agente.titular": getattr(params, "titular_id", None),
         "gen_ai.request.model": params.model or None,
         "esteira.execucao.timeout_s": params.timeout_seg,
         "esteira.composicao.tokens_entrada": composition_record.get("tokens_entrada"),
@@ -901,14 +983,108 @@ def _emit_admission_denied(config: dict, board_id: str, col_id: str, issue: dict
 
 
 def _resolve_platform(config: dict, agent_id: str) -> tuple[str | None, dict]:
-    from src.core.consumption_limit import LIMITS_KEY
-
-    if agent_id == LIMITS_KEY:
+    if agent_id in PLATFORM_RESERVED_KEYS:
         return None, {}
-    for platform_id, platform_agents in config.get("agents", {}).items():
-        if agent_id in platform_agents:
-            return platform_id, platform_agents[agent_id]
+    for platform_id, aid, agent_cfg in iter_agents(config):
+        if aid == agent_id:
+            return platform_id, agent_cfg
     return None, {}
+
+
+def _agent_unavailable_reason(config: dict, board_cfg: dict, board_id: str, col_id: str,
+                              issue: dict, agent_id: str) -> str | None:
+    """Motivo de o agente não poder executar agora, ou None se disponível (#358).
+
+    Indisponível quando a plataforma ou o modelo estão com o circuito aberto, ou
+    quando o limitador de consumo da plataforma nega a execução.
+    """
+    from src.core import ai_circuit_breaker as aicb
+
+    platform, agent_cfg = _resolve_platform(config, agent_id)
+    if not platform:
+        # Agente fora de `agents`: não há circuito nem limite a consultar. A
+        # seleção segue como antes e `call_agent` avisa que ele não existe.
+        return None
+    reason = aicb.AiCircuitBreaker().unavailable_reason(
+        platform, agent_cfg.get("model", ""), aicb.resolve_policy(config, platform))
+    if reason:
+        return reason
+    if not _consumption_allows(config, board_cfg, board_id, col_id, issue, agent_id):
+        return f"limite de consumo da plataforma {platform}"
+    return None
+
+
+def _select_agent(config: dict, board_cfg: dict, board_id: str, col_id: str, issue: dict,
+                  start: str, skip=()) -> tuple[str | None, list]:
+    """Primeiro agente disponível da corrente `start` → fallback → ... (#358).
+
+    `skip` pula agentes já tentados nesta entrega. Devolve `(agente, motivos)`,
+    onde `motivos` lista `(agente, motivo)` de quem foi pulado por
+    indisponibilidade; `agente` é None quando ninguém da corrente está disponível.
+    A corrente não forma ciclo (validado no startup); o conjunto `seen` só
+    protege contra uma config alterada em memória.
+    """
+    motivos: list = []
+    seen: set = set()
+    current = start
+    while current and current not in seen:
+        seen.add(current)
+        if current not in skip:
+            reason = _agent_unavailable_reason(config, board_cfg, board_id, col_id,
+                                               issue, current)
+            if reason is None:
+                return current, motivos
+            motivos.append((current, reason))
+        current = fallback_of(config, current)
+    return None, motivos
+
+
+def _agent_unavailable(config: dict, board_id: str, col_id: str, issue: dict,
+                       titular: str, motivos: list) -> None:
+    """AGENTE INDISPONÍVEL: ninguém da corrente pode executar (#358).
+
+    Registra o erro e conta a entrega no circuit breaker da issue, que pode
+    abrir o circuito dela como numa entrega comum.
+    """
+    from src.core.agent_circuit_break import (
+        CircuitBreaker, CircuitBreakStateError, resolve_policy,
+    )
+
+    detalhe = "; ".join(f"{a}: {m}" for a, m in motivos) or "nenhum agente na corrente"
+    log.error(
+        "Agent",
+        f"[{board_id}] #{issue['id']} AGENTE INDISPONÍVEL em '{col_id}' - {detalhe}",
+        event="agente_indisponivel", board_id=board_id, issue_id=str(issue["id"]),
+        col_id=col_id, agente_titular=titular,
+    )
+    _emit_admission_denied(config, board_id, col_id, issue, titular, "agente_indisponivel")
+    try:
+        CircuitBreaker(resolve_policy(config)).register_unavailable(
+            board_id, col_id, issue["id"])
+    except CircuitBreakStateError as exc:
+        log.error(
+            "CircuitBreak",
+            f"[{board_id}] #{issue['id']} indisponibilidade não contada - erro de "
+            f"integridade do limitador: {exc}",
+            event="agent_circuit_break_admission_error",
+            board_id=board_id, issue_id=str(issue["id"]),
+        )
+        telemetry.incidente("circuit_break_admissao_erro", board=board_id,
+                            issue=issue["id"])
+
+
+def _record_ai_result(config: dict, params, result) -> None:
+    """Conta o resultado no circuito do modelo e da plataforma (#358).
+
+    Todo resultado que não é sucesso pesa igual (falha, timeout, ambíguo,
+    ferramenta que não iniciou). Adapter sem resultado classificado (contrato
+    antigo, `None`) conta como sucesso, como no resto da esteira.
+    """
+    from src.core import ai_circuit_breaker as aicb
+
+    success = result is None or result.sucesso
+    aicb.AiCircuitBreaker().record(params.platform, params.model,
+                                   aicb.resolve_policy(config, params.platform), success)
 
 
 def _consumption_limiter(config: dict, board_cfg: dict):
@@ -1019,28 +1195,19 @@ def _write_execution_record(config, *, result, params, issue, board_id, col_id,
 
 
 def _admit_circuit_break(config: dict, board_id: str, col_id: str, issue: dict) -> bool:
-    """Avalia a admissão da entrega no limitador (#306).
+    """Avalia a admissão da entrega no limitador da issue (#306/#358).
 
-    Retorna True se o agente pode ser despachado; False se bloqueado (teto
-    atingido) ou negado por falha fechada (persistência/integridade). O estado
-    de contagem/bloqueio é persistido de forma atômica e protegida.
-
-    O sinal de retomada humana (`need_human` ainda presente no body) é derivado
-    de `_is_blocked`: `keep_task` não seleciona issues com `need_human`, logo
-    quando a admissão é alcançada com um `trip` persistido, a label já foi
-    removida — retomada humana que concede franquia nova.
+    Retorna True se o agente pode ser despachado (inclusive a execução de teste
+    do circuito meio aberto); False se o circuito está aberto ou se a admissão
+    foi negada por falha fechada (persistência/integridade).
     """
     from src.core.agent_circuit_break import (
         CircuitBreaker, CircuitBreakStateError, resolve_policy,
     )
 
-    policy = resolve_policy(config)
     issue_id = issue["id"]
-    need_human = _is_blocked(issue)
     try:
-        decision = CircuitBreaker(policy, board).admit(
-            board_id, col_id, issue_id, need_human_present=need_human
-        )
+        decision = CircuitBreaker(resolve_policy(config)).admit(board_id, col_id, issue_id)
     except CircuitBreakStateError as exc:
         # Fail-closed: erro de integridade/persistência nega a admissão desta
         # issue, sem assumir contagem vazia e sem iniciar o agente.
@@ -1054,6 +1221,34 @@ def _admit_circuit_break(config: dict, board_id: str, col_id: str, issue: dict) 
         telemetry.incidente("circuit_break_admissao_erro", board=board_id, issue=issue_id)
         return False
     return decision.admitted
+
+
+def _issue_circuit_open(config: dict, board_id: str, col_id: str, issue: dict) -> bool:
+    """True se o circuito da issue está aberto: a seleção pula a issue (#358)."""
+    from src.core.agent_circuit_break import CircuitBreaker, resolve_policy
+
+    return CircuitBreaker(resolve_policy(config)).is_open(board_id, col_id, issue["id"])
+
+
+def _record_issue_result(config: dict, board_id: str, col_id: str, issue: dict,
+                         success: bool) -> None:
+    """Resultado da entrega no circuito da issue (fecha/reabre o meio aberto)."""
+    from src.core.agent_circuit_break import (
+        CircuitBreaker, CircuitBreakStateError, resolve_policy,
+    )
+
+    try:
+        CircuitBreaker(resolve_policy(config)).record_result(
+            board_id, col_id, issue["id"], success)
+    except CircuitBreakStateError as exc:
+        log.error(
+            "CircuitBreak",
+            f"[{board_id}] #{issue['id']} resultado não registrado no limitador: {exc}",
+            event="agent_circuit_break_result_error",
+            board_id=board_id, issue_id=str(issue["id"]),
+        )
+        telemetry.incidente("circuit_break_admissao_erro", board=board_id,
+                            issue=issue["id"])
 
 
 def compose_execution_record(adapter, prompt: str, continuation_prompt: str | None,
@@ -1331,6 +1526,7 @@ def emit_config(config: dict) -> None:
         return
     from src.core.config import resolve_retry
     from src.core.consumption_limit import LIMITS_KEY
+    from src.core.ai_circuit_breaker import CIRCUIT_KEY
 
     try:
         boards = {bid: cfg for bid, cfg in (config.get("boards") or {}).items()
@@ -1338,10 +1534,13 @@ def emit_config(config: dict) -> None:
         colunas = [c for b in boards.values() for c in (b.get("columns") or {}).values()
                    if isinstance(c, dict)]
         agents = config.get("agents") or {}
-        n_agentes = sum(1 for plat in agents.values() if isinstance(plat, dict)
-                        for aid in plat if aid != LIMITS_KEY)
+        n_agentes = sum(1 for _ in iter_agents(config))
         com_limite = sorted(pid for pid, plat in agents.items()
                             if isinstance(plat, dict) and plat.get(LIMITS_KEY))
+        com_circuito = sorted(pid for pid, plat in agents.items()
+                              if isinstance(plat, dict) and plat.get(CIRCUIT_KEY))
+        com_reserva = sum(1 for _p, _a, c in iter_agents(config)
+                          if isinstance(c, dict) and c.get("fallback"))
         sync_cfg = config.get("sync") or {}
         registro = config.get("registro") or {}
         telemetry.emit(telemetry.EV_PIPE_CONFIG, {
@@ -1354,6 +1553,8 @@ def emit_config(config: dict) -> None:
             "esteira.config.agentes.total": n_agentes,
             "esteira.config.ia.plataformas": sorted(agents),
             "esteira.config.ia.plataformas_com_limite": com_limite,
+            "esteira.config.ia.plataformas_com_circuit_breaker": com_circuito,
+            "esteira.config.agentes.com_reserva": com_reserva,
             "esteira.config.sleep_s": config.get("sleep"),
             "esteira.config.agent_timeout_s": resolve_agent_timeout(config),
             "esteira.config.retry.max_tentativas": resolve_retry(config).max_tentativas,
@@ -1440,19 +1641,6 @@ def main():
             board.check_access(config)
         except BoardAccessError as e:
             log.error("Startup", f"Permissões insuficientes - esteira não iniciada: {e}")
-            raise SystemExit(1)
-
-        # Gate de capacidade do limitador (#306): com a política ativa, o
-        # adaptador PRECISA ter capacidade real de aplicar label (need_human).
-        # Um adaptador que herda o default no-op de BoardPort faria a sinalização
-        # de bloqueio parecer aplicada sem efeito — falha fechada na init.
-        from src.core.agent_circuit_break import (
-            check_label_capability, CircuitBreakStateError,
-        )
-        try:
-            check_label_capability(config, adapter)
-        except CircuitBreakStateError as e:
-            log.error("Startup", f"Capacidade ausente - esteira não iniciada: {e}")
             raise SystemExit(1)
 
         board_startup_sync(config)

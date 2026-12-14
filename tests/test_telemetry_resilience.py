@@ -190,7 +190,7 @@ def test_ct_res_05_main_encerra_telemetria_no_sigterm(isolamento):
     with patch.object(m, "check_config", return_value=config_base()), \
          patch.object(m, "setup_telemetry"), patch.object(m, "InstanceLock"), \
          patch.object(m, "startup"), patch.dict(m.ADAPTERS, {"github": MagicMock()}), \
-         patch.object(m, "Board"), patch("src.core.agent_circuit_break.check_label_capability"), \
+         patch.object(m, "Board"), \
          patch.object(m, "board_startup_sync"), \
          patch.object(m, "detect_local_all", side_effect=m._Shutdown()), \
          patch.object(m, "shutdown_telemetry") as encerrar, \

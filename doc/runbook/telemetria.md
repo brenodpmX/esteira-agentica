@@ -131,8 +131,8 @@ como atributo). Os atributos de contexto são `esteira.board.plataforma`,
 | `event.name` | Quando |
 |---|---|
 | `esteira.agente.execucao` | fim de toda execução de agente, qualquer desfecho |
-| `esteira.agente.admissao_negada` | execução não despachada (`cooldown`, `limite_consumo`, `circuit_break`, `composicao_recusada`) |
-| `esteira.agente.circuit_break` | trip do limitador e cada passo da sinalização (`persisted`, `labeled`, `signaled`) |
+| `esteira.agente.admissao_negada` | execução não despachada (`cooldown`, `limite_consumo`, `circuit_break`, `composicao_recusada`, `agente_indisponivel`) |
+| `esteira.agente.circuit_break` | mudança do circuito da issue (`esteira.circuit_break.passo` = `aberto`, `reaberto` ou `fechado`), com `esteira.circuit_break.duracao_s` quando abre |
 | `esteira.consumo.limite` | `bloqueio`, `retomada`, `unidade_divergente`, `virada_periodo` (`esteira.consumo.tipo`) |
 | `esteira.sync.item` | fim do processamento de cada item da fila (`aplicado`, `reenfileirado`, `dead_letter`) |
 | `esteira.board.api` | cada chamada ao provider do board (`ok`, `erro`, `rate_limit`) |
@@ -154,6 +154,7 @@ como atributo). Os atributos de contexto são `esteira.board.plataforma`,
 | `esteira.registro.expurgo` | expurgo dos registros de execução por retenção (`esteira.registro.removidos`, `.mantidos`, `.retencao_dias`) |
 | `esteira.pipe.config` | retrato da configuração no startup: hash (`esteira.config.hash`), contagens de boards, colunas e agentes, plataformas e chaves ligadas. Nunca o conteúdo do `pipe.yml` |
 | `esteira.pipe.preflight` | resultado de cada credencial no arranque (`esteira.preflight.credencial` = `ssh`, `gh` ou `kiro`; `esteira.preflight.ok`) |
+| `esteira.agente.circuito_ia` | mudança do circuito de um modelo ou de uma plataforma de IA (`esteira.ia.circuito.escopo` = `modelo` ou `plataforma`; `esteira.ia.circuito.estado` = `aberto`, `reaberto` ou `fechado`), com `esteira.ia.plataforma`, `gen_ai.request.model`, `esteira.ia.circuito.falhas`, `.limite`, `.janela_s`, `.duracao_s` e `.modelos` |
 
 Regras de leitura:
 
@@ -177,8 +178,10 @@ Regras de leitura:
   `consumo_estado_recuperado` (acumulado de consumo ausente ou corrompido,
   zerado), `consumo_persistencia_falha`, `consumo_fuso_invalido` (uma vez por
   plataforma e fuso), `consumo_config_invalida` (limites ilegíveis em runtime),
-  `circuit_break_admissao_erro`, `circuit_break_contagem_nao_gravada` e
-  `sync_breaker_estado_reiniciado`.
+  `circuit_break_admissao_erro`, `circuit_break_contagem_nao_gravada`,
+  `sync_breaker_estado_reiniciado`, `ia_circuito_estado_reiniciado` (estado do
+  circuito de modelo/plataforma ilegível, reiniciado sem bloqueios) e
+  `ia_circuito_persistencia_falha`.
 - `esteira.pipe.ciclo` traz também `esteira.board` (board da rotação),
   `esteira.ciclo.desfecho` (`tarefa`, `sem_tarefa`, `mudancas`, `fila_pendente`,
   `escalacao`, `auto_avanco`, `penalty`, `erro` ou `encerramento`),
@@ -186,7 +189,12 @@ Regras de leitura:
   duração das fases `esteira.ciclo.descoberta_s`, `.fila_s` e `.tarefa_s`.
   Volta com erro leva `error.type`.
 - Os eventos e métricas marcados como extensão foram somados ao contrato v1
-  sem renomear nem remover nada. `esteira.contrato` continua `1`.
+  sem renomear nem remover nada. `esteira.contrato` continua `1`. A única
+  exceção são os valores de `esteira.circuit_break.passo`, que mudaram na 1.32.0
+  junto com o próprio circuito da issue (não aplica mais `need_human`).
+- `esteira.agente.execucao` e `esteira.agente.despacho` trazem
+  `esteira.agente.titular` quando quem executou foi um agente reserva: o valor é
+  o id do titular que ele substituiu.
 - A esteira não reenvia execuções agrupadas. Quem consome correlaciona
   `esteira.agente.execucao` com o último `esteira.issue.upsert` pelo par
   (`service.instance.id`, `esteira.issue`).

@@ -189,7 +189,7 @@ class KiroCliAgent(AgentPort):
         índice não devem derrubar a classificação.
         """
         try:
-            return SessionIndex().get(params.issue_id, params.col_id)
+            return SessionIndex().get(params.issue_id, params.col_id, params.platform)
         except Exception:
             return None
 
@@ -235,9 +235,9 @@ class KiroCliAgent(AgentPort):
         # KIRO_HOME — não passamos `--agent`.
 
         # Retoma a sessão anterior se ainda existir.
-        # Chave por (issue, coluna) — E10 (não depende do agente).
+        # Chave por (plataforma, issue, coluna) — E10/#358 (não depende do agente).
         index = SessionIndex()
-        known_id = index.get(params.issue_id, params.col_id)
+        known_id = index.get(params.issue_id, params.col_id, params.platform)
         resuming = bool(known_id and self._session_exists(known_id, work_dir, env))
         self._last_sessao = "retomada" if resuming else "nova"
         if resuming:
@@ -272,7 +272,7 @@ class KiroCliAgent(AgentPort):
         # execução (mesma quando retomada por id, nova quando criada agora).
         current_id = self._latest_session_id(work_dir, env)
         if current_id:
-            index.set(params.issue_id, params.col_id, current_id)
+            index.set(params.issue_id, params.col_id, current_id, params.platform)
 
         # Reconstrói um transcript legível a partir dos eventos ACP (stdout) e
         # extrai o consumo (meteringUsage). O stderr é anexado cru: pode conter
